@@ -73,6 +73,7 @@ class ImportResult:
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _LOCATOR = re.compile(r"^L[0-9]+(?:-L[0-9]+)?(?::.*)?$")
+_LOCATOR_RANGE = re.compile(r"^L([0-9]+)(?:-L([0-9]+))?(?::.*)?$")
 
 
 def _text(value: Any, field: str) -> str:
@@ -107,12 +108,71 @@ def _safe_source_path(source_root: Path, source_file: str) -> Path:
     return candidate
 
 
-def _sha256(path: Path) -> str:
+def observe_text_source(path: Path) -> tuple[str, int]:
+    """Hash source bytes and count physical lines from one binary observation.
+
+    Returns the SHA-256 hex digest and the physical line count. Lines may use
+    LF or CRLF endings; a bare CR or invalid UTF-8 is rejected under the
+    initial text policy. Bytes are never normalized or re-encoded.
+    """
+
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    line_count = 0
+
+    try:
+        with path.open("rb") as stream:
+            for raw_line in stream:
+                digest.update(raw_line)
+
+                if raw_line.endswith(b"\r\n"):
+                    body = raw_line[:-2]
+                elif raw_line.endswith(b"\n"):
+                    body = raw_line[:-1]
+                else:
+                    body = raw_line
+
+                if b"\r" in body:
+                    raise ImportValidationError(
+                        f"unsupported bare CR in text source: {path.name}"
+                    )
+
+                body.decode("utf-8", errors="strict")
+                line_count += 1
+
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ImportValidationError(
+            f"source read or encoding failure: {path.name}"
+        ) from exc
+
+    return digest.hexdigest(), line_count
+
+
+def _locator_bounds(source_location: str, source_file: str) -> tuple[int, int]:
+    """Extract the inclusive line range of a grammar-checked locator."""
+
+    match = _LOCATOR_RANGE.fullmatch(source_location)
+    if match is None:
+        raise ImportValidationError(
+            f"source_location must use a line locator (for example L3): {source_location!r}"
+        )
+    start_text = match.group(1)
+    end_text = match.group(2) if match.group(2) is not None else start_text
+    try:
+        start_line = int(start_text)
+        end_line = int(end_text)
+    except ValueError as exc:
+        raise ImportValidationError(
+            f"source_location line number is unusable for {source_file}: {source_location!r}"
+        ) from exc
+    if start_line < 1:
+        raise ImportValidationError(
+            f"source_location line numbers start at 1 for {source_file}: {source_location!r}"
+        )
+    if end_line < start_line:
+        raise ImportValidationError(
+            f"source_location range is reversed for {source_file}: {source_location!r}"
+        )
+    return start_line, end_line
 
 
 def _source_revision(
@@ -120,6 +180,7 @@ def _source_revision(
     *,
     source_root: Path,
     expected_hashes: Mapping[str, str],
+    observations: dict[Path, tuple[str, int]],
 ) -> SourceRevision:
     source_file = _text(record.get("source_file"), "source_file")
     source_location = _text(record.get("source_location"), "source_location")
@@ -127,9 +188,21 @@ def _source_revision(
         raise ImportValidationError(
             f"source_location must use a line locator (for example L3): {source_location!r}"
         )
+    start_line, end_line = _locator_bounds(source_location, source_file)
 
     source_path = _safe_source_path(source_root, source_file)
-    actual_hash = _sha256(source_path)
+    observation = observations.get(source_path)
+    if observation is None:
+        observation = observe_text_source(source_path)
+        observations[source_path] = observation
+    actual_hash, line_count = observation
+
+    if end_line > line_count:
+        raise ImportValidationError(
+            f"source_location exceeds the {line_count} observed line(s) of "
+            f"{source_file}: {source_location!r}"
+        )
+
     expected = expected_hashes.get(source_file)
     declared = record.get("source_sha256")
     for label, value in (("expected", expected), ("declared", declared)):
@@ -174,6 +247,7 @@ def prepare_import(
         raise ImportValidationError("Graphify export must contain nodes and links lists")
 
     hashes = expected_hashes or {}
+    observations: dict[Path, tuple[str, int]] = {}
     node_ids: set[str] = set()
     nodes: list[PreparedNode] = []
     for raw in raw_nodes:
@@ -190,7 +264,10 @@ def prepare_import(
                 label=label,
                 node_key=_key("entity", project_id, node_id),
                 source=_source_revision(
-                    raw, source_root=source_root, expected_hashes=hashes
+                    raw,
+                    source_root=source_root,
+                    expected_hashes=hashes,
+                    observations=observations,
                 ),
             )
         )
@@ -208,7 +285,10 @@ def prepare_import(
             )
         relation = _text(raw.get("relation"), f"link[{index}].relation")
         source = _source_revision(
-            raw, source_root=source_root, expected_hashes=hashes
+            raw,
+            source_root=source_root,
+            expected_hashes=hashes,
+            observations=observations,
         )
         supplied_id = raw.get("id")
         relationship_id = (
