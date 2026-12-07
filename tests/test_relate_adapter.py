@@ -257,6 +257,30 @@ class TestSourceEvidenceIntegrity(unittest.TestCase):
         with self.assertRaises(ImportValidationError):
             self.prepare(self.payload(location=location, source_file=source_file))
 
+    def test_single_line_range_and_malformed_grammar_are_handled(self):
+        self.assertLocatorAccepted("L2-L2")
+        for location in ("L1-L0", "L-1", "L1-3", "l1", "L1x"):
+            with self.subTest(location=location):
+                self.assertLocatorRejected(location)
+
+    def test_non_ascii_numeric_digits_are_rejected(self):
+        for location in ("Ｌ１", "L１", "L١", "L1٢"):
+            with self.subTest(location=location):
+                self.assertLocatorRejected(location)
+
+    def test_u2028_is_content_and_not_a_physical_line(self):
+        content = "alpha\u2028beta\n"
+        raw = content.encode("utf-8")
+        (self.root / "sep.txt").write_bytes(raw)
+
+        self.assertLocatorAccepted("L1", source_file="sep.txt")
+        self.assertLocatorRejected("L2", source_file="sep.txt")
+
+        prepared = self.prepare(self.payload(location="L1", source_file="sep.txt"))
+        self.assertEqual(
+            prepared.nodes[0].source.sha256, hashlib.sha256(raw).hexdigest()
+        )
+
     def test_locator_acceptance_table_for_four_line_source(self):
         for location in ("L1", "L4", "L1-L4", "L2:note", "L02"):
             with self.subTest(location=location):
@@ -410,6 +434,16 @@ class TestSourceEvidenceIntegrity(unittest.TestCase):
         )
 
 
+class _DatabaseSentinel:
+    """Stands in for a database and fails on any attribute access or assignment."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"unexpected database attribute access: {name}")
+
+    def __setattr__(self, name, value):
+        raise AssertionError(f"unexpected database attribute assignment: {name}")
+
+
 class TestLocatorDatabaseIntegration(unittest.TestCase):
     """CF-004R-LOC: an invalid locator never reaches the database."""
 
@@ -489,6 +523,207 @@ class TestLocatorDatabaseIntegration(unittest.TestCase):
             self.assertEqual(current_relationships(reopened, "demo"), current_before)
             self.assertEqual(historical_relationships(reopened, "demo"), historical_before)
             self.assertEqual(self.snapshot_ids(reopened), ["s1"])
+
+    def test_source_open_failure_is_rejected_before_database_access(self):
+        (self.root / "boom.txt").write_bytes(b"one\ntwo\n")
+        batch = {
+            "nodes": [
+                {"id": "n1", "label": "n1", "source_file": "boom.txt", "source_location": "L1"}
+            ],
+            "links": [],
+        }
+        db = relate.connect(str(self.path))
+        self.addCleanup(db.close)
+
+        real_open = Path.open
+
+        def failing_open(path, *args, **kwargs):
+            if path.name == "boom.txt":
+                raise OSError("simulated open failure")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", new=failing_open):
+            with mock.patch.object(db, "execute", wraps=db.execute) as spy:
+                with self.assertRaises(ImportValidationError):
+                    import_graph(
+                        db, batch, project_id="demo", snapshot_id="s-openfail", source_root=self.root
+                    )
+                spy.assert_not_called()
+
+    def test_source_read_failure_is_rejected_before_database_access(self):
+        (self.root / "boom.txt").write_bytes(b"one\ntwo\n")
+        batch = {
+            "nodes": [
+                {"id": "n1", "label": "n1", "source_file": "boom.txt", "source_location": "L1"}
+            ],
+            "links": [],
+        }
+        db = relate.connect(str(self.path))
+        self.addCleanup(db.close)
+
+        real_open = Path.open
+
+        class ReadFailingStream:
+            def __init__(self, handle):
+                self._handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                self._handle.close()
+                return False
+
+            def __iter__(self):
+                raise OSError("simulated read failure")
+
+        def failing_read(path, *args, **kwargs):
+            handle = real_open(path, *args, **kwargs)
+            if path.name == "boom.txt":
+                return ReadFailingStream(handle)
+            handle.close()
+            raise AssertionError(f"unexpected source open: {path}")
+
+        with mock.patch.object(Path, "open", new=failing_read):
+            with mock.patch.object(db, "execute", wraps=db.execute) as spy:
+                with self.assertRaises(ImportValidationError):
+                    import_graph(
+                        db, batch, project_id="demo", snapshot_id="s-readfail", source_root=self.root
+                    )
+                spy.assert_not_called()
+
+    def test_invalid_locator_is_rejected_before_any_database_sentinel_access(self):
+        batch = self.valid_batch()
+        batch["links"].append(
+            {
+                "id": "e2",
+                "source": "n2",
+                "target": "n1",
+                "relation": "backref",
+                "source_file": "four.txt",
+                "source_location": "L99999",
+            }
+        )
+
+        with self.assertRaises(ImportValidationError):
+            import_graph(
+                _DatabaseSentinel(),
+                batch,
+                project_id="demo",
+                snapshot_id="s-sentinel",
+                source_root=self.root,
+            )
+
+    def project_state(self, db, project_id):
+        def rows(query):
+            return [
+                dict(row)
+                for row in db.execute(query, {"project_id": project_id}).fetchall()
+            ]
+
+        return {
+            "entities": rows(
+                "MATCH (n:CFEntity {project_id: $project_id}) "
+                "RETURN n.entity_id AS entity_id, n.label AS label, "
+                "n.current AS is_current, n.current_snapshot AS current_snapshot "
+                "ORDER BY entity_id"
+            ),
+            "evidence": rows(
+                "MATCH (n:CFEntity {project_id: $project_id})-[p:CF_EVIDENCE]"
+                "->(s:CFSourceRevision {project_id: $project_id}) "
+                "RETURN n.entity_id AS entity_id, p.snapshot_id AS snapshot_id, "
+                "p.source_location AS source_location, p.active AS is_active, "
+                "s.source_file AS source_file, s.sha256 AS sha256 "
+                "ORDER BY entity_id, snapshot_id, source_location"
+            ),
+            "sources": rows(
+                "MATCH (s:CFSourceRevision {project_id: $project_id}) "
+                "RETURN s.source_file AS source_file, s.sha256 AS sha256, "
+                "s.revision_id AS revision_id ORDER BY revision_id"
+            ),
+            "snapshots": rows(
+                "MATCH (s:CFExtractionSnapshot {project_id: $project_id}) "
+                "RETURN s.snapshot_id AS snapshot_id, s.current AS is_current "
+                "ORDER BY snapshot_id"
+            ),
+            "relationships": rows(
+                "MATCH (a:CFEntity {project_id: $project_id})-[r:CF_RELATES]->(b:CFEntity) "
+                "RETURN a.entity_id AS source, r.relation AS relation, "
+                "b.entity_id AS target, r.snapshot_id AS snapshot, "
+                "r.source_location AS source_location, r.active AS is_active "
+                "ORDER BY snapshot, source, target"
+            ),
+            "current": current_relationships(db, project_id),
+            "historical": historical_relationships(db, project_id),
+        }
+
+    def test_invalid_locator_leaves_all_project_state_untouched(self):
+        db = relate.connect(str(self.path))
+        self.addCleanup(db.close)
+
+        import_graph(
+            db, self.valid_batch(), project_id="alpha", snapshot_id="s1", source_root=self.root
+        )
+        # Change the source bytes between imports so the s1 relationship gets a new
+        # revision_id and deactivates into history (same content would re-MERGE the
+        # identical edge_key and reactivate it instead of preserving history).
+        (self.root / "four.txt").write_bytes(b"alpha\nbeta\ngamma\ndelta\nepsilon\n")
+        second = self.valid_batch()
+        second["links"].append(
+            {
+                "id": "e2",
+                "source": "n2",
+                "target": "n1",
+                "relation": "backref",
+                "source_file": "four.txt",
+                "source_location": "L2",
+            }
+        )
+        import_graph(
+            db, second, project_id="alpha", snapshot_id="s2", source_root=self.root
+        )
+        import_graph(
+            db, self.valid_batch(), project_id="beta", snapshot_id="b1", source_root=self.root
+        )
+
+        self.assertEqual(len(historical_relationships(db, "alpha")), 1)
+        self.assertEqual(len(current_relationships(db, "alpha")), 2)
+        self.assertEqual(len(historical_relationships(db, "beta")), 0)
+
+        alpha_before = self.project_state(db, "alpha")
+        beta_before = self.project_state(db, "beta")
+
+        bad = second
+        bad["links"].append(
+            {
+                "id": "e3",
+                "source": "n1",
+                "target": "n2",
+                "relation": "forwardref",
+                "source_file": "four.txt",
+                "source_location": "L99999",
+            }
+        )
+        with self.assertRaises(ImportValidationError):
+            import_graph(
+                db, bad, project_id="alpha", snapshot_id="s3", source_root=self.root
+            )
+
+        self.assertEqual(self.project_state(db, "alpha"), alpha_before)
+        self.assertEqual(self.project_state(db, "beta"), beta_before)
+        snapshot_rows = db.execute(
+            "MATCH (s:CFExtractionSnapshot {project_id: $project_id}) "
+            "RETURN s.snapshot_id AS snapshot_id ORDER BY snapshot_id",
+            {"project_id": "alpha"},
+        ).fetchall()
+        self.assertEqual(
+            [row["snapshot_id"] for row in snapshot_rows], ["s1", "s2"]
+        )
+
+        db.close()
+        with relate.connect(str(self.path), read_only=True) as reopened:
+            self.assertEqual(self.project_state(reopened, "alpha"), alpha_before)
+            self.assertEqual(self.project_state(reopened, "beta"), beta_before)
 
 
 if __name__ == "__main__":
