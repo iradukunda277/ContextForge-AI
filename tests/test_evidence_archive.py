@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import relate
@@ -40,6 +41,76 @@ class _DatabaseSentinel:
 
 class ArchiveBackedImportTest(unittest.TestCase):
     """Isolated source dir, archive dir and Relate database per test."""
+
+    def test_equivalent_temporary_path_alias_preserves_acceptance_assertions(self):
+        factory = tempfile.TemporaryDirectory
+
+        def aliased_temporary_directory():
+            temp = factory()
+            path = Path(temp.name)
+            # A portable equivalent spelling reproduces lexical path mismatch.
+            alias = path / ".." / path.name
+            return SimpleNamespace(name=str(alias), cleanup=temp.cleanup)
+
+        with mock.patch.object(tempfile, "TemporaryDirectory", aliased_temporary_directory):
+            for name in (
+                "test_scanner_rejects_malformed_prefix_and_foreign_symlink",
+                "test_live_source_modified_between_capture_and_publication",
+            ):
+                with self.subTest(test=name):
+                    result = unittest.TestResult()
+                    ArchiveBackedImportTest(name).run(result)
+                    self.assertEqual(result.testsRun, 1)
+                    self.assertEqual(result.errors, [])
+                    self.assertEqual(result.failures, [])
+                    self.assertEqual(result.skipped, [])
+
+    def test_cross_project_capture_publication_rejected_without_foreign_cleanup(self):
+        archive = EvidenceArchive(self.archive_root)
+        self.assert_foreign_capture_rejected(archive, archive, "foreign", "demo")
+
+    def test_cross_archive_capture_publication_rejected_without_foreign_cleanup(self):
+        other_root = self.root / "other-archive"
+        other_root.mkdir()
+        owner = EvidenceArchive(other_root)
+        target = EvidenceArchive(self.archive_root)
+        self.assert_foreign_capture_rejected(owner, target, "demo", "demo")
+
+    def assert_foreign_capture_rejected(self, owner, target, owner_project, target_project):
+        for sealed in (False, True):
+            with self.subTest(sealed=sealed):
+                capture = owner.begin_capture(project_id=owner_project)
+                self.addCleanup(capture.discard)
+                data = b"foreign staging bytes\n"
+                capture.write(data)
+                if sealed:
+                    capture.seal()
+                before = sorted(p.relative_to(target.root).as_posix()
+                                for p in target.root.rglob("*"))
+                with mock.patch.object(capture, "verify", wraps=capture.verify) as verify, \
+                     mock.patch.object(capture, "discard", wraps=capture.discard) as discard, \
+                     mock.patch("src.evidence_archive.os.link", wraps=os.link) as link:
+                    with self.assertRaises(ArchiveError) as ctx:
+                        target.publish(capture, project_id=target_project)
+                    self.assertEqual(ctx.exception.code, "INVALID_REFERENCE")
+                    verify.assert_not_called()
+                    discard.assert_not_called()
+                    link.assert_not_called()
+                self.assertEqual(capture._sealed, sealed)
+                self.assertFalse(capture._discarded)
+                self.assertTrue(capture.path.is_file())
+                self.assertEqual(sorted(p.relative_to(target.root).as_posix()
+                                        for p in target.root.rglob("*")), before)
+                if not sealed:
+                    capture.write(b"still owned\n")
+                    data += b"still owned\n"
+                capture.seal()
+                self.assertEqual(capture.path.read_bytes(), data)
+                # The rejection must leave the capture usable by its rightful owner.
+                reopened_owner = EvidenceArchive(owner.root)
+                obj = reopened_owner.publish(capture, project_id=owner_project)
+                self.assertEqual(reopened_owner.read_bytes(obj.reference,
+                                                          project_id=owner_project), data)
 
     def test_stage_tamper_rejected_before_publication(self):
         for replacement in (b"evil\n", b"longer evil\n"):
@@ -389,7 +460,7 @@ with mock.patch("src.relate_adapter._commit_prepared", side_effect=lambda *a, **
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.source_root = self.root / "source"
         self.archive_root = self.root / "archive"
         self.source_root.mkdir()

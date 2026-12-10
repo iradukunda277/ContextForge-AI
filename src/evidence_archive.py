@@ -89,9 +89,10 @@ class StagedCapture:
     archival capture.
     """
 
-    def __init__(self, path: Path, handle, *, sync_root=None) -> None:
+    def __init__(self, path: Path, handle, *, sync_root=None, ownership=None) -> None:
         self.path = path
         self._sync_root = sync_root
+        self._ownership = ownership
         self._handle = handle
         self._sealed = False
         self._discarded = False
@@ -342,10 +343,25 @@ class EvidenceArchive:
             except OSError as cleanup_error:
                 exc.add_note(f"staging allocation cleanup failed: {cleanup_error}")
             raise ArchiveError(f"cannot open staging handle: {exc}", "STAGING_FAILURE") from exc
-        return StagedCapture(Path(temp_path), handle, sync_root=self.root)
+        path = Path(temp_path)
+        return StagedCapture(
+            path, handle, sync_root=self.root,
+            ownership=(self.root, self.project_digest(project_id), path),
+        )
 
     def publish(self, capture: StagedCapture, *, project_id: str) -> ArchivedObject:
         """Publish and remove owned staging; preserve primary error on cleanup failure."""
+        # Validate before entering the cleanup boundary: foreign captures must
+        # remain untouched, including their open handles and staging names.
+        project = self.project_digest(project_id)
+        if (not isinstance(capture, StagedCapture)
+                or capture._ownership != (self.root, project, capture.path)
+                or capture.path.parent != self.root / "v1" / project / ".staging"):
+            raise ArchiveError(
+                "capture does not belong to this archive root and project",
+                "INVALID_REFERENCE",
+            )
+        self._assert_within_root(capture.path)
         try:
             obj = self._publish(capture, project_id=project_id)
         except BaseException as primary:
