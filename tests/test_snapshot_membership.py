@@ -525,6 +525,79 @@ with relate.connect(sys.argv[1],read_only=True) as db:
             self.put()
         self.assertEqual(self.fingerprint(),before)
 
+    def assert_origin_corruption_rejected(self, query, params, snapshots=("s1", "s2")):
+        before = self.fingerprint()
+        digests = self.db.execute(
+            "MATCH (s:CFExtractionSnapshot) RETURN s.batch_digest AS b, s.membership_digest AS m ORDER BY s.key"
+        ).fetchall()
+        self.db.autocommit = False
+        try:
+            self.db.execute(query, params)
+            self.assertEqual(self.db.execute(
+                "MATCH (s:CFExtractionSnapshot) RETURN s.batch_digest AS b, s.membership_digest AS m ORDER BY s.key"
+            ).fetchall(), digests)
+            for snapshot in snapshots:
+                with self.subTest(read_snapshot=snapshot):
+                    with self.assertRaises(SnapshotIntegrityError):
+                        get_snapshot(self.db, "p", snapshot)
+        finally:
+            self.db.rollback()
+            self.db.autocommit = True
+        self.assertEqual(self.fingerprint(), before)
+
+    def test_origin_rewired_to_impostor_with_identical_scope_ids_is_rejected(self):
+        from src.snapshot_membership import legacy_key
+        self.put()
+        self.put("s2", {"nodes": [], "links": []}, mode="INCREMENTAL")
+        for label, field, ident in (("CFNodeObservation", "node_id", "a"),
+                                    ("CFLinkObservation", "relationship_id", "e")):
+            for key in (legacy_key("snapshot", "p", "s1"), "wrong-key"):
+                with self.subTest(kind=label, key=key):
+                    query = f"""MATCH ()-[e:CF_OBS_ORIGIN]->(o:{label} {{{field}:$ident, project_id:'p'}})
+                    DELETE e CREATE (fake:Impostor) SET fake += $fake
+                    CREATE (fake)-[replacement:CF_OBS_ORIGIN]->(o) SET replacement += $edge"""
+                    observation = K("node-observation/v1" if label == "CFNodeObservation" else "link-observation/v1", "p", "s1", ident)
+                    self.assert_origin_corruption_rejected(query, dict(
+                        ident=ident, fake=dict(project_id="p", snapshot_id="s1", key=key),
+                        edge=dict(project_id="p", key=K("origin/v1", "p", observation))))
+
+    def test_original_membership_rewired_to_impostor_is_rejected_for_inherited_observations(self):
+        from src.snapshot_membership import legacy_key
+        self.put()
+        self.put("s2", {"nodes": [], "links": []}, mode="INCREMENTAL")
+        for kind, label, field, ident, edge_type in (
+            ("node", "CFNodeObservation", "node_id", "a", "CF_SNAP_NODE"),
+            ("link", "CFLinkObservation", "relationship_id", "e", "CF_SNAP_LINK"),
+        ):
+            for key in (legacy_key("snapshot", "p", "s1"), "wrong-key"):
+                with self.subTest(kind=kind, key=key):
+                    query = f"""MATCH (s:CFExtractionSnapshot {{project_id:'p', snapshot_id:'s1'}})
+                    -[m:{edge_type}]->(o:{label} {{{field}:$ident}})
+                    DELETE m CREATE (fake:Impostor) SET fake += $fake
+                    CREATE (fake)-[replacement:{edge_type}]->(o) SET replacement += $edge"""
+                    self.assert_origin_corruption_rejected(query, dict(
+                        ident=ident, fake=dict(project_id="p", snapshot_id="s1", key=key),
+                        edge=dict(project_id="p", key=K("membership/v1", "p", "s1", kind, ident))))
+
+    def test_malformed_extra_and_duplicate_bindings_are_not_filtered_out(self):
+        self.put()
+        self.put("s2", {"nodes": [], "links": []}, mode="INCREMENTAL")
+        for kind, label, field, ident, membership in (
+            ("node", "CFNodeObservation", "node_id", "a", "CF_SNAP_NODE"),
+            ("link", "CFLinkObservation", "relationship_id", "e", "CF_SNAP_LINK"),
+        ):
+            for edge_type in ("CF_OBS_ORIGIN", membership,
+                              "CF_SNAP_LINK" if kind == "node" else "CF_SNAP_NODE"):
+                for duplicate in (False, True):
+                    with self.subTest(kind=kind, edge=edge_type, duplicate=duplicate):
+                        match = f"MATCH (o:{label} {{{field}:$ident,project_id:'p'}}) "
+                        source = ("MATCH (s:CFExtractionSnapshot {project_id:'p',snapshot_id:'s1'}) "
+                                  if duplicate else "CREATE (s:Impostor {project_id:'foreign',snapshot_id:'wrong',key:'forged'}) ")
+                        query = match + source + f"CREATE (s)-[extra:{edge_type}]->(o) SET extra += $edge"
+                        observation = K(kind+"-observation/v1", "p", "s1", ident)
+                        edge_key = K("origin/v1", "p", observation) if edge_type == "CF_OBS_ORIGIN" else K("membership/v1", "p", "s1", kind, ident)
+                        self.assert_origin_corruption_rejected(query, dict(ident=ident, edge=dict(project_id="p",key=edge_key)))
+
 
 if __name__ == "__main__":
     unittest.main()

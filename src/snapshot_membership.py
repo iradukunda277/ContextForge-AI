@@ -150,7 +150,7 @@ class Snapshot:
     current: bool
 
 
-_SNAPSHOTS = "MATCH (s:CFExtractionSnapshot {project_id:$project}) RETURN properties(s) AS p"
+_SNAPSHOTS = "MATCH (s:CFExtractionSnapshot {project_id:$project}) RETURN properties(s) AS p, id(s) AS node_id"
 _NODE_MEMBERS = """MATCH (s:CFExtractionSnapshot {project_id:$project, snapshot_id:$snapshot})
 -[m:CF_SNAP_NODE]->(o) RETURN properties(m) AS m, properties(o) AS o, labels(o) AS labels"""
 _LINK_MEMBERS = """MATCH (s:CFExtractionSnapshot {project_id:$project, snapshot_id:$snapshot})
@@ -160,15 +160,18 @@ RETURN properties(o) AS o, properties(e) AS e, properties(s) AS s, labels(s) AS 
 _ENTITY_BINDING = """MATCH (o {key:$key})-[e:CF_OBS_ENTITY]->(n)
 RETURN properties(e) AS e, properties(n) AS n, labels(n) AS labels"""
 _ORIGIN_BINDING = """MATCH (s)-[e:CF_OBS_ORIGIN]->(o {key:$key})
-RETURN properties(s) AS s, properties(e) AS e"""
-_ORIGIN_NODE_MEMBER = """MATCH (s)-[m:CF_SNAP_NODE]->(o {key:$key})
-WHERE s.project_id=$project AND s.snapshot_id=$origin RETURN properties(m) AS m"""
-_ORIGIN_LINK_MEMBER = """MATCH (s)-[m:CF_SNAP_LINK]->(o {key:$key})
-WHERE s.project_id=$project AND s.snapshot_id=$origin RETURN properties(m) AS m"""
+RETURN properties(s) AS s, properties(e) AS e,
+       labels(s) AS snapshot_labels, id(s) AS snapshot_node_id"""
+_MEMBERSHIP_BINDINGS = """MATCH (s)-[m]->(o {key:$key})
+WHERE type(m) IN ['CF_SNAP_NODE', 'CF_SNAP_LINK']
+RETURN properties(s) AS s, properties(m) AS m, type(m) AS membership_type,
+       labels(s) AS snapshot_labels, id(s) AS snapshot_node_id"""
 
 
 def _snapshots(db, project):
-    values = [r["p"] for r in rows(db, _SNAPSHOTS, project=project)]
+    # Internal node IDs are session-local validation evidence, never persisted
+    # in canonical records, digests, receipts or public snapshot values.
+    values = [dict(r["p"], _node_id=r["node_id"]) for r in rows(db, _SNAPSHOTS, project=project)]
     if any(type(v.get("snap_schema")) is not int or v["snap_schema"] != 1 for v in values):
         raise LegacySnapshotError("unversioned/unknown snapshot schema; migration deferred to GATE")
     by_id = {}
@@ -243,6 +246,43 @@ def _validate_record(kind, record):
                 raise ValueError("invalid optional record string")
 
 
+def _snapshot_endpoint(row, project, chain):
+    """Resolve an unfiltered binding endpoint to the actual scoped snapshot."""
+    source = row["s"]
+    sid = source.get("snapshot_id")
+    expected = chain.get(sid)
+    if (expected is None or "CFExtractionSnapshot" not in row["snapshot_labels"]
+            or source.get("project_id") != project
+            or source.get("key") != legacy_key("snapshot", project, sid)
+            or row["snapshot_node_id"] != expected["_node_id"]):
+        raise ValueError("binding endpoint is not the canonical scoped snapshot")
+    return sid
+
+
+def _validate_origin_bindings(db, project, kind, obs, chain):
+    origins = rows(db, _ORIGIN_BINDING, key=obs.key)
+    if (len(origins) != 1 or _snapshot_endpoint(origins[0], project, chain) != obs.origin
+            or origins[0]["e"].get("project_id") != project
+            or origins[0]["e"].get("key") != K("origin/v1", project, obs.key)):
+        raise ValueError("origin binding")
+
+    # Inspect all incoming membership bindings. Later snapshots may legitimately
+    # inherit this observation; malformed extras must not disappear behind scope,
+    # label, origin-ID or edge-kind filters.
+    seen = set()
+    for row in rows(db, _MEMBERSHIP_BINDINGS, key=obs.key):
+        sid = _snapshot_endpoint(row, project, chain)
+        membership = row["m"]
+        if (sid in seen or row["membership_type"] != ("CF_SNAP_NODE" if kind == "node" else "CF_SNAP_LINK")
+                or chain[sid]["sequence"] < chain[obs.origin]["sequence"]
+                or membership.get("project_id") != project
+                or membership.get("key") != K("membership/v1", project, sid, kind, obs.logical_id)):
+            raise ValueError("ambiguous or invalid snapshot membership binding")
+        seen.add(sid)
+    if obs.origin not in seen:
+        raise ValueError("missing original membership")
+
+
 def _members(db, project, snapshot, kind, chain):
     result = {}
     query = _NODE_MEMBERS if kind == "node" else _LINK_MEMBERS
@@ -275,16 +315,7 @@ def _members(db, project, snapshot, kind, chain):
                     or source[0]["e"].get("project_id") != project or any(source[0]["s"].get(k) != v for k,v in expected_source.items())):
                 raise ValueError("source identity/binding")
             _validate_archive_metadata(source[0]["s"], project, record["sha256"])
-            origins = rows(db, _ORIGIN_BINDING, key=obs.key)
-            if (len(origins) != 1 or origins[0]["s"].get("project_id") != project
-                    or origins[0]["s"].get("snapshot_id") != origin or origins[0]["e"].get("project_id") != project
-                    or origins[0]["e"].get("key") != K("origin/v1", project, obs.key)):
-                raise ValueError("origin binding")
-            origin_member = rows(db, _ORIGIN_NODE_MEMBER if kind == "node" else _ORIGIN_LINK_MEMBER,
-                                 key=obs.key, project=project, origin=origin)
-            if (len(origin_member) != 1 or origin_member[0]["m"].get("project_id") != project
-                    or origin_member[0]["m"].get("key") != K("membership/v1", project, origin, kind, ident)):
-                raise ValueError("missing original membership")
+            _validate_origin_bindings(db, project, kind, obs, chain)
             if kind == "node":
                 entities = rows(db, _ENTITY_BINDING, key=obs.key)
                 if (len(entities) != 1 or "CFEntity" not in entities[0]["labels"]
