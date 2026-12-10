@@ -89,12 +89,14 @@ class StagedCapture:
     archival capture.
     """
 
-    def __init__(self, path: Path, handle) -> None:
+    def __init__(self, path: Path, handle, *, sync_root=None) -> None:
         self.path = path
+        self._sync_root = sync_root
         self._handle = handle
         self._sealed = False
         self._discarded = False
         self.size = 0
+        self._digest = hashlib.sha256()
 
     def write(self, raw: bytes) -> None:
         if self._sealed or self._discarded:
@@ -102,7 +104,13 @@ class StagedCapture:
                 "staging capture is no longer open for writing",
                 "STAGING_FAILURE",
             )
-        self._handle.write(raw)
+        try:
+            written = self._handle.write(raw)
+            if written != len(raw):
+                raise OSError("incomplete staging write")
+        except OSError as exc:
+            raise ArchiveError(f"staging write failed: {exc}", "STAGING_FAILURE") from exc
+        self._digest.update(raw)
         self.size += len(raw)
 
     def seal(self) -> None:
@@ -125,32 +133,63 @@ class StagedCapture:
         try:
             self._handle.flush()
             os.fsync(self._handle.fileno())
-        except OSError as exc:
-            raise ArchiveError(
-                f"staging flush/fsync failed for {self.path.name}: {exc}",
-                "STAGING_FAILURE",
-            ) from exc
-        finally:
-            self._sealed = True
-            self._close()
-
-    def _close(self) -> None:
-        try:
             self._handle.close()
-        except OSError:
-            pass
+        except OSError as exc:
+            raise ArchiveError(f"staging flush/fsync/close failed: {exc}", "STAGING_FAILURE") from exc
+        self._sealed = True
+
+    def verify(self, expected_digest=None):
+        self.seal()
+        try:
+            digest = _hash_file(self.path)
+            size = self.path.stat().st_size
+        except OSError as exc:
+            raise ArchiveError(f"staging verification failed: {exc}", "STAGING_FAILURE") from exc
+        if digest != self._digest.hexdigest() or size != self.size or (
+            expected_digest is not None and digest != expected_digest
+        ):
+            raise ArchiveError("staged bytes differ from observation", "STAGING_FAILURE")
+        return digest, size
 
     def discard(self) -> None:
-        """Best-effort removal of the staging file; idempotent."""
+        """Remove owned staging, reporting failure; safe to retry."""
 
         if self._discarded:
             return
-        self._discarded = True
-        self._close()
         try:
+            self._handle.close()
             self.path.unlink(missing_ok=True)
-        except OSError:
-            pass
+            if self._sync_root is not None:
+                _sync_directories(self.path.parent, self._sync_root)
+        except OSError as exc:
+            raise ArchiveError(f"staging cleanup failed: {exc}", "STAGING_FAILURE") from exc
+        self._discarded = True
+
+
+def _sync_directories(directory: Path, root: Path) -> None:
+    """Sync directory entries through root on POSIX.
+
+    Windows has no portable directory fsync; file fsync and closed handles
+    are provided, without a power-loss durability guarantee.
+    """
+    if os.name == "nt":
+        return
+    if directory != root and root not in directory.parents:
+        raise ArchiveError("directory sync path escapes root", "INVALID_REFERENCE")
+    current = directory
+    while True:
+        try:
+            fd = os.open(current, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise ArchiveError(f"directory synchronization failed: {exc}", "PUBLISH_FAILURE") from exc
+        if current == root:
+            break
+        current = current.parent
+
 
 
 class EvidenceArchive:
@@ -166,23 +205,23 @@ class EvidenceArchive:
     """
 
     def __init__(self, root) -> None:
-        self.root = Path(root)
+        self.root = Path(root).resolve()
 
     # -- identity and references -------------------------------------------
 
     def project_digest(self, project_id: str) -> str:
         """Namespace digest for a project id (§7)."""
 
-        if not isinstance(project_id, str) or not project_id:
+        if not isinstance(project_id, str) or not project_id.strip():
             raise ArchiveError(
                 "project_id must be a non-empty string", "INVALID_REFERENCE"
             )
-        return hashlib.sha256(project_id.encode("utf-8")).hexdigest()
+        return hashlib.sha256(project_id.strip().encode("utf-8")).hexdigest()
 
     def reference_for(self, project_id: str, digest: str) -> str:
         """Canonical reference for a blob digest within a project (§7)."""
 
-        if not isinstance(digest, str) or not _SHA256.match(digest):
+        if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
             raise ArchiveError(
                 f"invalid SHA-256 digest: {digest!r}", "INVALID_REFERENCE"
             )
@@ -207,7 +246,7 @@ class EvidenceArchive:
     def _path_from_reference(self, reference: str) -> Path:
         """Resolve a canonical reference to a path contained under root."""
 
-        match = _REFERENCE.match(reference)
+        match = _REFERENCE.fullmatch(reference)
         if match is None:
             raise ArchiveError(
                 f"invalid archive reference: {reference!r}",
@@ -230,10 +269,19 @@ class EvidenceArchive:
         """
 
         try:
+            current = path
+            while current != self.root:
+                if current.is_symlink():
+                    raise ArchiveError("symlink inside archive namespace", "INVALID_REFERENCE")
+                if current.parent == current:
+                    raise ArchiveError("path outside archive namespace", "INVALID_REFERENCE")
+                current = current.parent
             resolved = path.resolve()
             root_resolved = self.root.resolve()
-        except OSError:
-            return path
+            if resolved != path.absolute():
+                raise ArchiveError("archive path redirects through a link or junction", "INVALID_REFERENCE")
+        except (OSError, RuntimeError) as exc:
+            raise ArchiveError(f"cannot resolve archive path: {exc}", "INVALID_REFERENCE") from exc
         try:
             resolved.relative_to(root_resolved)
         except ValueError as exc:
@@ -251,7 +299,7 @@ class EvidenceArchive:
                 f"archive reference must be a string: {reference!r}",
                 "INVALID_REFERENCE",
             )
-        match = _REFERENCE.match(reference)
+        match = _REFERENCE.fullmatch(reference)
         if match is None:
             raise ArchiveError(
                 f"invalid archive reference: {reference!r}",
@@ -267,14 +315,14 @@ class EvidenceArchive:
 
     # -- capture and publication (§9A, §9C) ---------------------------------
 
-    def begin_capture(self) -> StagedCapture:
+    def begin_capture(self, *, project_id: str) -> StagedCapture:
         """Create a unique staging file for one source's raw bytes (§9A.1).
 
-        Staging files live under ``<root>/staging`` and are removed once the
+        Staging files live under ``<root>/v1/<project_digest>/.staging`` and are removed once the
         capture is published or discarded. Temporary directories may remain.
         """
 
-        staging_dir = self.root / "staging"
+        staging_dir = self._assert_within_root(self.root / "v1" / self.project_digest(project_id) / ".staging")
         try:
             staging_dir.mkdir(parents=True, exist_ok=True)
             handle_fd, temp_path = tempfile.mkstemp(
@@ -285,10 +333,31 @@ class EvidenceArchive:
                 f"cannot create staging file under {staging_dir}: {exc}",
                 "STAGING_FAILURE",
             ) from exc
-        handle = os.fdopen(handle_fd, "wb")
-        return StagedCapture(Path(temp_path), handle)
+        try:
+            handle = os.fdopen(handle_fd, "wb")
+        except OSError as exc:
+            try:
+                os.close(handle_fd)
+                Path(temp_path).unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                exc.add_note(f"staging allocation cleanup failed: {cleanup_error}")
+            raise ArchiveError(f"cannot open staging handle: {exc}", "STAGING_FAILURE") from exc
+        return StagedCapture(Path(temp_path), handle, sync_root=self.root)
 
-    def publish(
+    def publish(self, capture: StagedCapture, *, project_id: str) -> ArchivedObject:
+        """Publish and remove owned staging; preserve primary error on cleanup failure."""
+        try:
+            obj = self._publish(capture, project_id=project_id)
+        except BaseException as primary:
+            try:
+                capture.discard()
+            except Exception as cleanup_error:
+                primary.add_note(f"staging cleanup failed: {cleanup_error}")
+            raise
+        capture.discard()
+        return obj
+
+    def _publish(
         self, capture: StagedCapture, *, project_id: str
     ) -> ArchivedObject:
         """Atomically publish a sealed capture into the object store (§9C).
@@ -305,22 +374,7 @@ class EvidenceArchive:
             raise ArchiveError(
                 "capture was discarded before publication", "PUBLISH_FAILURE"
             )
-        capture.seal()
-
-        try:
-            digest = _hash_file(capture.path)
-            actual_size = capture.path.stat().st_size
-        except OSError as exc:
-            raise ArchiveError(
-                f"staged file is unreadable during publish: {exc}",
-                "PUBLISH_FAILURE",
-            ) from exc
-        if actual_size != capture.size:
-            raise ArchiveError(
-                f"staged size mismatch for {capture.path.name}: "
-                f"observed {capture.size}, staged {actual_size}",
-                "STAGING_FAILURE",
-            )
+        digest, actual_size = capture.verify()
 
         reference = self.reference_for(project_id, digest)
         final_path = self._path_from_reference(reference)
@@ -335,27 +389,18 @@ class EvidenceArchive:
             ) from exc
 
         try:
-            if final_path.exists():
-                self._verify_existing_object(final_path, digest, actual_size)
-                capture.discard()
-                return ArchivedObject(
-                    digest=digest,
-                    size=actual_size,
-                    reference=reference,
-                    path=final_path,
-                )
-            os.link(capture.path, final_path)
-        except ArchiveError:
-            capture.discard()
-            raise
+            try:
+                os.link(capture.path, final_path)
+            except FileExistsError:
+                pass
+            self._verify_existing_object(final_path, digest, actual_size)
+            _sync_directories(directory, self.root)
         except OSError as exc:
-            capture.discard()
             raise ArchiveError(
                 f"cannot hard-link publish object to {final_path}: {exc}",
                 "PUBLISH_FAILURE",
             ) from exc
 
-        capture.discard()
         return ArchivedObject(
             digest=digest,
             size=actual_size,
@@ -368,6 +413,8 @@ class EvidenceArchive:
     ) -> None:
         """Confirm an existing blob is intact; reject corruption, never fix."""
 
+        if not path.is_file():
+            raise ArchiveError("archive object is not a regular file", "UNREADABLE")
         try:
             actual_size = path.stat().st_size
         except OSError as exc:
@@ -381,7 +428,10 @@ class EvidenceArchive:
                 f"expected {expected_size}, found {actual_size}",
                 "HASH_MISMATCH",
             )
-        actual_digest = _hash_file(path)
+        try:
+            actual_digest = _hash_file(path)
+        except OSError as exc:
+            raise ArchiveError(f"object verification failed: {exc}", "UNREADABLE") from exc
         if actual_digest != expected_digest:
             raise ArchiveError(
                 f"existing object is corrupted: {path.name} "
@@ -417,7 +467,7 @@ class EvidenceArchive:
                 f"archived object is unreadable: {reference}: {exc}",
                 "UNREADABLE",
             ) from exc
-        expected_digest = _REFERENCE.match(reference).group(3)
+        expected_digest = _REFERENCE.fullmatch(reference).group(3)
         try:
             actual_digest = _hash_file(path)
         except OSError as exc:
@@ -444,7 +494,10 @@ class EvidenceArchive:
         obj = self.read_object(reference, project_id=project_id)
         try:
             with obj.path.open("rb") as handle:
-                return handle.read()
+                data = handle.read()
+                if _hash_bytes(data) != obj.digest or len(data) != obj.size:
+                    raise ArchiveError("archived bytes changed during retrieval", "HASH_MISMATCH")
+                return data
         except OSError as exc:
             raise ArchiveError(
                 f"archived bytes are unreadable: {reference}: {exc}",
@@ -588,7 +641,8 @@ def read_archived_source(db, archive, *, project_id, revision_id) -> bytes:
             f"source revision {revision_id!r} is not archived (legacy)",
             "UNARCHIVED",
         )
-    if (ref is None) != (size is None) or not isinstance(ref, str):
+    if ((ref is None) != (size is None) or not isinstance(ref, str)
+            or type(size) is not int or size < 0):
         raise ArchiveError(
             f"source revision {revision_id!r} carries inconsistent archive "
             f"metadata (archive_ref={ref!r}, archive_size={size!r})",
@@ -646,7 +700,8 @@ def _classify_revision_row(row, archive, project_id, referenced, report):
     if ref is None and size is None:
         report.unarchived.append(revision_id)
         return
-    if (ref is None) != (size is None) or not isinstance(ref, str):
+    if ((ref is None) != (size is None) or not isinstance(ref, str)
+            or type(size) is not int or size < 0):
         report.invalid_metadata.append(revision_id)
         return
 
@@ -674,7 +729,7 @@ def _classify_revision_row(row, archive, project_id, referenced, report):
         report.unreadable.append(revision_id)
         return
 
-    embedded = _REFERENCE.match(ref).group(3)
+    embedded = _REFERENCE.fullmatch(ref).group(3)
     if _hash_bytes(data) != embedded:
         report.corrupted.append(revision_id)
     elif len(data) != size:
@@ -693,40 +748,51 @@ def _scan_archive_filesystem(archive, project_id, referenced, report):
     """
 
     root = archive.root
-    staging_dir = root / "staging"
-
-    if staging_dir.is_dir():
-        for dirpath, _dirnames, filenames in os.walk(
-            staging_dir, followlinks=False
-        ):
-            for name in filenames:
-                report.stale_staging.append(
-                    _rel_path(root, Path(dirpath) / name)
-                )
-
-    if root.is_dir():
-        for entry in root.iterdir():
-            if entry.name in ("v1", "staging"):
-                continue
-            report.unexpected.append(_rel_path(root, entry))
-
     project_ns = root / "v1" / archive.project_digest(project_id)
+    try:
+        archive._assert_within_root(project_ns)
+    except ArchiveError:
+        report.unexpected.append(_rel_path(root, project_ns))
+        return
+    staging_dir = project_ns / ".staging"
+    try:
+        archive._assert_within_root(staging_dir)
+    except ArchiveError:
+        report.unexpected.append(_rel_path(root, staging_dir))
+        staging_dir = None
+    if staging_dir is not None and staging_dir.is_dir():
+        for entry in staging_dir.iterdir():
+            report.stale_staging.append(_rel_path(root, entry))
+
     if not project_ns.is_dir():
         return
     for entry in project_ns.iterdir():
-        if entry.name == "sha256":
+        if entry.name in ("sha256", ".staging"):
             continue
         report.unexpected.append(_rel_path(root, entry))
 
     sha_dir = project_ns / "sha256"
+    try:
+        archive._assert_within_root(sha_dir)
+    except ArchiveError:
+        report.unexpected.append(_rel_path(root, sha_dir))
+        return
+    if sha_dir.is_symlink():
+        report.unexpected.append(_rel_path(root, sha_dir))
+        return
     if not sha_dir.is_dir():
         return
     for prefix_dir in sha_dir.iterdir():
-        if not prefix_dir.is_dir() or not _is_hex_prefix(prefix_dir.name):
+        try:
+            archive._assert_within_root(prefix_dir)
+        except ArchiveError:
+            report.unexpected.append(_rel_path(root, prefix_dir))
+            continue
+        if prefix_dir.is_symlink() or not prefix_dir.is_dir() or not _is_hex_prefix(prefix_dir.name):
             report.unexpected.append(_rel_path(root, prefix_dir))
             continue
         for blob in prefix_dir.iterdir():
-            if not blob.is_file() or not _SHA256.match(blob.name):
+            if blob.is_symlink() or not blob.is_file() or not _SHA256.fullmatch(blob.name) or blob.name[:2] != prefix_dir.name:
                 report.unexpected.append(_rel_path(root, blob))
                 continue
             reference = (

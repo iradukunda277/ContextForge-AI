@@ -6,7 +6,10 @@ them into the full acceptance-test oracle for the §13 scenarios.
 """
 
 import hashlib
+from contextlib import nullcontext
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,6 +40,351 @@ class _DatabaseSentinel:
 
 class ArchiveBackedImportTest(unittest.TestCase):
     """Isolated source dir, archive dir and Relate database per test."""
+
+    def test_stage_tamper_rejected_before_publication(self):
+        for replacement in (b"evil\n", b"longer evil\n"):
+            with self.subTest(replacement=replacement):
+                archive = EvidenceArchive(self.archive_root)
+                capture = archive.begin_capture(project_id="demo")
+                capture.write(b"good\n")
+                capture.seal()
+                capture.path.write_bytes(replacement)
+                with self.assertRaises(ArchiveError):
+                    archive.publish(capture, project_id="demo")
+                capture.discard()
+                self.assertEqual(self.blob_paths(), [])
+
+    def test_short_write_and_cleanup_failures_are_typed(self):
+        handle = mock.Mock()
+        handle.write.return_value = 1
+        capture = StagedCapture(self.root / "stage", handle)
+        with self.assertRaises(ArchiveError) as ctx:
+            capture.write(b"long write")
+        self.assertEqual(ctx.exception.code, "STAGING_FAILURE")
+        capture = EvidenceArchive(self.archive_root).begin_capture(project_id="demo")
+        with mock.patch.object(Path, "unlink", side_effect=OSError("cleanup")):
+            with self.assertRaises(ArchiveError):
+                capture.discard()
+        capture.discard()
+
+    def test_directory_sync_propagates_failure(self):
+        from src.evidence_archive import _sync_directories
+        with mock.patch("src.evidence_archive.os.name", "posix"), \
+             mock.patch("src.evidence_archive.os.open", return_value=123), \
+             mock.patch("src.evidence_archive.os.close"), \
+             mock.patch("src.evidence_archive.os.fsync", side_effect=OSError("sync")):
+            with self.assertRaises(ArchiveError):
+                _sync_directories(self.archive_root, self.archive_root)
+
+    def test_scoped_staging_and_reconciliation(self):
+        archive = EvidenceArchive(self.archive_root)
+        capture = archive.begin_capture(project_id="foreign")
+        self.addCleanup(capture.discard)
+        self.assertIn(archive.project_digest("foreign"), capture.path.parts)
+        report = reconcile_archive(self.connect(), archive, project_id="demo")
+        self.assertEqual(report.stale_staging, [])
+        self.assertEqual(report.unexpected, [])
+
+    def test_overlapping_and_git_roots_rejected_without_database(self):
+        (self.source_root / "four.txt").write_bytes(b"valid\n")
+        for root in (self.source_root, self.source_root / "nested", self.root,
+                     Path(__file__).resolve().parents[1]):
+            with self.subTest(root=root), self.assertRaises(ArchiveError):
+                import_graph(_DatabaseSentinel(), self.payload(), project_id="demo",
+                             snapshot_id="s", source_root=self.source_root,
+                             archive=EvidenceArchive(root))
+
+    def test_archived_invalid_utf8_is_validation_failure(self):
+        (self.source_root / "four.txt").write_bytes(b"\xff\n")
+        with self.assertRaises(ImportValidationError):
+            import_graph(_DatabaseSentinel(), self.payload(), project_id="demo",
+                         snapshot_id="s", source_root=self.source_root,
+                         archive=EvidenceArchive(self.archive_root))
+
+    def test_aliases_and_duplicate_content_publish_once(self):
+        (self.source_root / "four.txt").write_bytes(b"same\n")
+        (self.source_root / "other.txt").write_bytes(b"same\n")
+        payload = self.payload()
+        for i, name in enumerate(("./four.txt", "other.txt")):
+            payload["nodes"].append(dict(payload["nodes"][0], id=f"alias{i}", source_file=name))
+        archive = EvidenceArchive(self.archive_root)
+        with mock.patch.object(archive, "publish", wraps=archive.publish) as publish:
+            db = self.connect()
+            import_graph(db, payload, project_id="demo", snapshot_id="s",
+                         source_root=self.source_root, archive=archive)
+        self.assertEqual(publish.call_count, 1)
+        self.assertEqual(len(self.revision_ids(db)), 3)
+        self.assertEqual(self.staging_files(), [])
+
+    def test_noncanonical_references_and_resolution_fail_closed(self):
+        archive = EvidenceArchive(self.archive_root)
+        digest = hashlib.sha256(b"data").hexdigest()
+        for value in (digest + "\n", digest.upper()):
+            with self.assertRaises(ArchiveError):
+                archive.reference_for("demo", value)
+        ref = archive.reference_for("demo", digest)
+        with self.assertRaises(ArchiveError):
+            archive.object_path(ref + "\n", project_id="demo")
+        with mock.patch.object(Path, "resolve", side_effect=OSError("resolve")):
+            with self.assertRaises(ArchiveError):
+                archive.object_path(ref, project_id="demo")
+
+    def test_failed_rollback_does_not_restore_autocommit(self):
+        (self.source_root / "four.txt").write_bytes(b"valid\n")
+        db = self.connect()
+        with mock.patch.object(db, "rollback", side_effect=RuntimeError("rollback broken")):
+            with self.assertRaises(ArchiveError) as ctx:
+                import_graph(db, self.payload(), project_id="demo", snapshot_id="s",
+                             source_root=self.source_root,
+                             archive=EvidenceArchive(self.archive_root), fail_after=6)
+        self.assertIn("rollback", str(ctx.exception))
+        self.assertFalse(db.autocommit)
+        db.rollback()
+        db.autocommit = True
+        self.assertEqual(self.revision_ids(db), [])
+
+    def test_stage_verified_before_preflight_and_cleanup_failure_blocks_commit(self):
+        (self.source_root / "four.txt").write_bytes(b"valid\n")
+        archive = EvidenceArchive(self.archive_root)
+        real_seal = StagedCapture.seal
+        def tamper(capture):
+            real_seal(capture)
+            capture.path.write_bytes(b"wrong\n")
+        with mock.patch.object(StagedCapture, "seal", tamper), mock.patch("src.relate_adapter._preflight_archive", side_effect=AssertionError("preflight before verification")):
+            with self.assertRaises(ArchiveError):
+                import_graph(_DatabaseSentinel(), self.payload(), project_id="demo",
+                             snapshot_id="s", source_root=self.source_root, archive=archive)
+        db = self.connect()
+        with mock.patch.object(Path, "unlink", side_effect=OSError("cleanup blocked")):
+            with self.assertRaises(ArchiveError):
+                import_graph(db, self.payload(), project_id="demo", snapshot_id="s",
+                             source_root=self.source_root, archive=archive)
+        self.assertEqual(self.revision_ids(db), [])
+
+    def test_scanner_rejects_malformed_prefix_and_foreign_symlink(self):
+        archive = EvidenceArchive(self.archive_root)
+        digest = hashlib.sha256(b"orphan").hexdigest()
+        wrong = archive.path_for("demo", digest).parent.parent / "ff" / digest
+        wrong.parent.mkdir(parents=True)
+        wrong.write_bytes(b"orphan")
+        report = reconcile_archive(self.connect(), archive, project_id="demo")
+        self.assertEqual(report.unreferenced, [])
+        self.assertIn(wrong.relative_to(self.archive_root).as_posix(), report.unexpected)
+        path = archive.path_for("demo", digest)
+        with mock.patch.object(Path, "is_symlink", return_value=True):
+            with self.assertRaises(ArchiveError):
+                archive.object_path(archive.reference_for("demo", digest), project_id="demo")
+
+    def test_stage_flush_and_close_failures_are_typed(self):
+        for operation in ("flush", "close"):
+            with self.subTest(operation=operation):
+                capture = EvidenceArchive(self.archive_root).begin_capture(project_id="demo")
+                self.addCleanup(capture.discard)
+                handle = mock.Mock(wraps=capture._handle)
+                getattr(handle, operation).side_effect = OSError(operation)
+                capture._handle = handle
+                try:
+                    with self.assertRaises(ArchiveError):
+                        capture.seal()
+                finally:
+                    capture._handle = handle._mock_wraps
+
+    def test_io_failures_preserve_committed_graph_and_primary_failure(self):
+        (self.source_root / "four.txt").write_bytes(b"old\n")
+        db = self.connect()
+        archive = EvidenceArchive(self.archive_root)
+        import_graph(db, self.payload(), project_id="demo", snapshot_id="old",
+                     source_root=self.source_root, archive=archive)
+        revisions = self.revision_ids(db)
+        blobs = {p: p.read_bytes() for p in self.blob_paths()}
+        (self.source_root / "four.txt").write_bytes(b"new\n")
+        for operation in ("write", "flush", "fsync"):
+            with self.subTest(operation=operation):
+                original = archive.begin_capture
+                def capture_with_failure(**kwargs):
+                    capture = original(**kwargs)
+                    handle = mock.Mock(wraps=capture._handle)
+                    if operation != "fsync":
+                        getattr(handle, operation).side_effect = OSError(operation)
+                    capture._handle = handle
+                    return capture
+                with mock.patch.object(archive, "begin_capture", side_effect=capture_with_failure), \
+                     mock.patch("src.evidence_archive.os.fsync", side_effect=OSError("fsync")) if operation == "fsync" else nullcontext():
+                    with self.assertRaises(ArchiveError) as ctx:
+                        import_graph(db, self.payload(), project_id="demo", snapshot_id="new",
+                                     source_root=self.source_root, archive=archive)
+                self.assertEqual(ctx.exception.code, "STAGING_FAILURE")
+                self.assertEqual(self.revision_ids(db), revisions)
+                self.assertEqual({p: p.read_bytes() for p in self.blob_paths()}, blobs)
+                self.assertEqual(self.staging_files(), [])
+        capture = archive.begin_capture(project_id="demo")
+        capture.write(b"data\n")
+        with mock.patch("src.evidence_archive.os.link", side_effect=OSError("primary link")), \
+             mock.patch.object(Path, "unlink", side_effect=OSError("secondary cleanup")):
+            with self.assertRaises(ArchiveError) as ctx:
+                archive.publish(capture, project_id="demo")
+        self.assertIn("primary link", str(ctx.exception))
+        self.assertTrue(any("secondary cleanup" in n for n in ctx.exception.__notes__))
+        capture.discard()
+
+    def test_scoped_mixed_reconciliation_and_query_failure(self):
+        (self.source_root / "four.txt").write_bytes(b"valid\n")
+        archive = EvidenceArchive(self.archive_root)
+        db = self.connect()
+        import_graph(db, self.payload(), project_id="demo", snapshot_id="d",
+                     source_root=self.source_root, archive=archive)
+        import_graph(db, self.payload(), project_id="foreign", snapshot_id="f",
+                     source_root=self.source_root, archive=archive)
+        foreign = archive.begin_capture(project_id="foreign")
+        self.addCleanup(foreign.discard)
+        foreign.write(b"foreign stale\n")
+        foreign.seal()
+        before = {p: p.read_bytes() for p in self.archive_root.rglob("*") if p.is_file()}
+        report = reconcile_archive(db, archive, project_id="demo")
+        self.assertEqual(len(report.verified), 1)
+        self.assertEqual(report.stale_staging, [])
+        self.assertEqual(report.unreferenced, [])
+        self.assertEqual({p: p.read_bytes() for p in self.archive_root.rglob("*") if p.is_file()}, before)
+        with mock.patch.object(db, "execute", side_effect=RuntimeError("query failed")):
+            failed = reconcile_archive(db, archive, project_id="demo")
+        self.assertIsNotNone(failed.query_error)
+        self.assertEqual(failed.unreferenced, [])
+
+    def test_directory_sync_visits_root(self):
+        from src.evidence_archive import _sync_directories
+        directory = self.archive_root / "v1" / "project" / "sha256" / "ab"
+        with mock.patch("src.evidence_archive.os.name", "posix"), \
+             mock.patch("src.evidence_archive.os.open", return_value=123) as opened, \
+             mock.patch("src.evidence_archive.os.close") as closed, \
+             mock.patch("src.evidence_archive.os.fsync") as synced:
+            _sync_directories(directory, self.archive_root)
+        self.assertEqual([c.args[0] for c in opened.call_args_list],
+                         [directory, directory.parent, directory.parent.parent,
+                          directory.parent.parent.parent, self.archive_root])
+        self.assertEqual(synced.call_count, 5)
+        self.assertEqual(closed.call_count, 5)
+
+    def test_alias_publication_order_does_not_reuse_discarded_capture(self):
+        (self.source_root / "four.txt").write_bytes(b"alias\n")
+        payload = self.payload()
+        for i in range(12):
+            payload["nodes"].append(dict(payload["nodes"][0], id=f"alias{i}", source_file="./" * (i + 1) + "four.txt"))
+        db = self.connect()
+        import_graph(db, payload, project_id="demo", snapshot_id="s",
+                     source_root=self.source_root, archive=EvidenceArchive(self.archive_root))
+        self.assertEqual(len(self.revision_ids(db)), 13)
+
+    def test_legacy_reimport_preserves_archive_metadata_and_reuse_syncs(self):
+        (self.source_root / "four.txt").write_bytes(b"valid\n")
+        archive = EvidenceArchive(self.archive_root)
+        db = self.connect()
+        import_graph(db, self.payload(), project_id="demo", snapshot_id="archived",
+                     source_root=self.source_root, archive=archive)
+        before = self.revision_metadata(db, "four.txt")
+        import_graph(db, self.payload(), project_id="demo", snapshot_id="legacy",
+                     source_root=self.source_root)
+        self.assertEqual(self.revision_metadata(db, "four.txt"), before)
+        with mock.patch("src.evidence_archive._sync_directories",
+                        side_effect=ArchiveError("sync failed", "PUBLISH_FAILURE")) as sync:
+            with self.assertRaises(ArchiveError):
+                import_graph(db, self.payload(), project_id="demo", snapshot_id="sync-failed",
+                             source_root=self.source_root, archive=archive)
+        self.assertTrue(sync.called)
+        snapshots = db.execute("MATCH (s:CFExtractionSnapshot) RETURN s.snapshot_id AS id").fetchall()
+        self.assertEqual(sorted(r["id"] for r in snapshots), ["archived", "legacy"])
+
+    def test_nonregular_final_object_rejected_without_graph_mutation(self):
+        data = b"valid\n"
+        (self.source_root / "four.txt").write_bytes(data)
+        archive = EvidenceArchive(self.archive_root)
+        path = archive.path_for("demo", hashlib.sha256(data).hexdigest())
+        path.mkdir(parents=True)
+        db = self.connect()
+        with self.assertRaises(ArchiveError) as ctx:
+            import_graph(db, self.payload(), project_id="demo", snapshot_id="s",
+                         source_root=self.source_root, archive=archive)
+        self.assertEqual(ctx.exception.code, "UNREADABLE")
+        self.assertEqual(self.revision_ids(db), [])
+        self.assertTrue(path.is_dir())
+
+    def test_subprocess_recovery_and_interruption_preserve_populated_graph(self):
+        archive = EvidenceArchive(self.archive_root)
+        content = b"original\r\nutf8 \xc3\xa9\n"
+        (self.source_root / "four.txt").write_bytes(content)
+        db = self.connect()
+        payload = self.link_payload()
+        payload["links"][0].update(relation="supports", source_file="four.txt", source_location="L1")
+        import_graph(db, payload, project_id="demo", snapshot_id="old",
+                     source_root=self.source_root, archive=archive)
+        revision = self.revision_ids(db)[0]
+        def state(connection):
+            result = {label: connection.execute(f"MATCH (n:{label}) RETURN n ORDER BY n.key").fetchall()
+                      for label in ("CFEntity", "CFSourceRevision", "CFExtractionSnapshot")}
+            result["edges"] = connection.execute("MATCH ()-[r]->() RETURN r ORDER BY r.key").fetchall()
+            return result
+        before = state(db)
+        (self.source_root / "four.txt").write_bytes(b"new content\nsecond\n")
+        with self.assertRaises(ArchiveError):
+            import_graph(db, payload, project_id="demo", snapshot_id="failed",
+                         source_root=self.source_root, archive=archive, fail_after=7)
+        self.assertEqual(state(db), before)
+        db.close()
+        script = '''
+import sys, json, relate
+from pathlib import Path
+from src.evidence_archive import EvidenceArchive, read_archived_source, reconcile_archive
+with relate.connect(sys.argv[1], read_only=True) as db:
+    a = EvidenceArchive(sys.argv[2])
+    data = read_archived_source(db, a, project_id="demo", revision_id=sys.argv[3])
+    try:
+        read_archived_source(db, a, project_id="foreign", revision_id=sys.argv[3])
+    except Exception as exc:
+        assert exc.code == "NOT_FOUND"
+    else:
+        raise AssertionError("foreign recovery allowed")
+    print(data.hex())
+'''
+        args = [sys.executable, "-c", script, str(self.db_path), str(self.archive_root), revision]
+        recovered = subprocess.run(args, capture_output=True, text=True, timeout=30)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertEqual(bytes.fromhex(recovered.stdout.strip()), content)
+        (self.source_root / "four.txt").write_bytes(b"interrupted new bytes\n")
+        interrupt = '''
+import os, sys, relate
+from pathlib import Path
+from unittest import mock
+from src.evidence_archive import EvidenceArchive
+from src.relate_adapter import import_graph
+db = relate.connect(sys.argv[1])
+a = EvidenceArchive(sys.argv[2])
+payload = {"nodes":[{"id":"n1","label":"four.txt","source_file":"four.txt","source_location":"L1"}],"links":[]}
+# All blobs and staging cleanup are complete at this graph transaction boundary.
+with mock.patch("src.relate_adapter._commit_prepared", side_effect=lambda *a, **k: os._exit(73)):
+    import_graph(db, payload, project_id="demo", snapshot_id="killed", source_root=Path(sys.argv[3]), archive=a)
+'''
+        killed = subprocess.run([sys.executable, "-c", interrupt, str(self.db_path),
+                                 str(self.archive_root), str(self.source_root)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(killed.returncode, 73, killed.stderr)
+        with relate.connect(str(self.db_path), read_only=True) as reopened:
+            self.assertEqual(state(reopened), before)
+            report = reconcile_archive(reopened, archive, project_id="demo")
+            expected = archive.reference_for("demo", hashlib.sha256(b"interrupted new bytes\n").hexdigest())
+            self.assertIn(expected, report.unreferenced)
+            self.assertEqual(read_archived_source(reopened, archive, project_id="demo", revision_id=revision), content)
+
+    def test_final_link_verified_before_graph_mutation(self):
+        (self.source_root / "four.txt").write_bytes(b"good\n")
+        original = os.link
+        def corrupt_link(src, dst):
+            original(src, dst)
+            Path(dst).write_bytes(b"evil\n")
+        db = self.connect()
+        with mock.patch("src.evidence_archive.os.link", side_effect=corrupt_link):
+            with self.assertRaises(ArchiveError):
+                import_graph(db, self.payload(), project_id="demo",
+                             snapshot_id="s1", source_root=self.source_root,
+                             archive=EvidenceArchive(self.archive_root))
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -101,7 +449,7 @@ class ArchiveBackedImportTest(unittest.TestCase):
         )
 
     def staging_files(self):
-        staging = self.archive_root / "staging"
+        staging = self.archive_root / "v1" / EvidenceArchive(self.archive_root).project_digest("demo") / ".staging"
         if not staging.exists():
             return []
         return sorted(path for path in staging.rglob("*") if path.is_file())
@@ -1272,16 +1620,16 @@ class ArchiveBackedImportTest(unittest.TestCase):
         )
 
         # orphan: a blob no revision references.
-        capture = archive.begin_capture()
+        capture = archive.begin_capture(project_id="demo")
         capture.write(b"orphan bytes\n")
         capture.seal()
         published_orphan = archive.publish(capture, project_id="demo")
 
         # stale staging and unexpected root entries.
-        staging = self.archive_root / "staging"
+        staging = self.archive_root / "v1" / EvidenceArchive(self.archive_root).project_digest("demo") / ".staging"
         staging.mkdir(exist_ok=True)
         (staging / "leftover.tmp").write_bytes(b"stale\n")
-        (self.archive_root / "notes.txt").write_bytes(b"stray\n")
+        (self.archive_root / "v1" / archive.project_digest("demo") / "notes.txt").write_bytes(b"stray\n")
 
         def archive_fingerprint():
             return {
@@ -1318,8 +1666,8 @@ class ArchiveBackedImportTest(unittest.TestCase):
             [self.revision_metadata(db, "legacy.txt")["revision_id"]],
         )
         self.assertEqual(report.unreferenced, [published_orphan.reference])
-        self.assertEqual(report.stale_staging, ["staging/leftover.tmp"])
-        self.assertEqual(report.unexpected, ["notes.txt"])
+        self.assertEqual(report.stale_staging, [f"v1/{archive.project_digest('demo')}/.staging/leftover.tmp"])
+        self.assertEqual(report.unexpected, [f"v1/{archive.project_digest('demo')}/notes.txt"])
         self.assertEqual(report.unreadable, [])
         # Data-integrity problems (missing, corrupted, invalid metadata)
         # make the project non-intact even though the archive was not
@@ -1331,7 +1679,7 @@ class ArchiveBackedImportTest(unittest.TestCase):
         self.assertEqual(
             [path.name for path in self.staging_files()], ["leftover.tmp"]
         )
-        self.assertTrue((self.archive_root / "notes.txt").is_file())
+        self.assertTrue((self.archive_root / "v1" / archive.project_digest("demo") / "notes.txt").is_file())
 
     def test_conflicting_or_inconsistent_archive_metadata_rejected(self):
         # Scenario 25 — preexisting archive metadata that conflicts with,

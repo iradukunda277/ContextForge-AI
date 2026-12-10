@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 
 from dataclasses import dataclass
@@ -173,21 +172,25 @@ class _StagingSink:
     ``EvidenceArchive.publish`` later hard-links into the object store.
     """
 
-    def __init__(self, archive: Any) -> None:
+    def __init__(self, archive: Any, project_id: str) -> None:
         self._archive = archive
+        self.project_id = project_id
         self.captures: dict[Path, Any] = {}
 
     def create_capture(self) -> Any:
-        return self._archive.begin_capture()
+        return self._archive.begin_capture(project_id=self.project_id)
 
 
 def _discard_quietly(capture: Any) -> None:
-    """Best-effort removal of a staging file; never masks the active error."""
-
+    """Clean owned staging; preserve primary failure and attach cleanup evidence."""
+    import sys
+    primary = sys.exception()
     try:
         capture.discard()
-    except OSError:
-        pass
+    except Exception as cleanup_error:
+        if primary is None:
+            raise
+        primary.add_note(f"staging cleanup failed: {cleanup_error}")
 
 
 def _locator_bounds(source_location: str, source_file: str) -> tuple[int, int]:
@@ -247,7 +250,7 @@ def _source_revision(
                         observation = _observe_text_stream(
                             stream, source_name=source_file, sink=capture
                         )
-                except OSError as exc:
+                except (OSError, UnicodeDecodeError) as exc:
                     _discard_quietly(capture)
                     raise ImportValidationError(
                         f"source read or encoding failure: {source_file}"
@@ -519,7 +522,7 @@ def _preflight_archive(db: Any, prepared: PreparedImport) -> dict:
         size = row["archive_size"]
         if ref is None and size is None:
             continue
-        if (ref is None) != (size is None):
+        if (ref is None) != (size is None) or type(size) is not int or size < 0:
             raise ArchiveError(
                 f"revision {revision_id!r} carries inconsistent archive "
                 f"metadata (archive_ref={ref!r}, archive_size={size!r})",
@@ -551,30 +554,6 @@ def _check_metadata_conflicts(
         )
 
 
-def _sync_new_ancestors(directory: Path, stop: Path) -> None:
-    """Durability for newly created archive directories: fsync each created
-    ancestor from ``directory`` up to (but not including) the pre-existing
-    ``stop``. Portable best effort; unsupported operations are ignored."""
-
-    current = directory
-    while current != stop and current.is_dir():
-        try:
-            handle = current.open("rb")
-        except OSError:
-            break
-        try:
-            if hasattr(os.fsync, "fileno"):
-                os.fsync(handle.fileno())
-        except (OSError, ValueError):
-            pass
-        finally:
-            handle.close()
-        parent = current.parent
-        if parent == current:
-            break
-        current = parent
-
-
 def _run_archived_import(
     db: Any,
     prepared: PreparedImport,
@@ -600,6 +579,7 @@ def _run_archived_import(
 
     expected: dict[str, tuple[str, int]] = {}
     for revision_id, (_source_file, sha256, capture) in captures.items():
+        capture.verify(sha256)
         expected[revision_id] = (
             archive.reference_for(project_id, sha256),
             capture.size,
@@ -611,149 +591,27 @@ def _run_archived_import(
     published: dict[str, tuple[str, int]] = {}
     for revision_id in sorted(captures):
         _source_file, sha256, capture = captures[revision_id]
-        obj = archive.publish(capture, project_id=project_id)
-        published[obj.digest] = (obj.reference, obj.size)
+        if sha256 not in published:
+            obj = archive.publish(capture, project_id=project_id)
+            if obj.digest != sha256:
+                raise ArchiveError("published digest differs from observation", "HASH_MISMATCH")
+            published[sha256] = (obj.reference, obj.size)
+    for capture in staging_sink.captures.values():
+        capture.discard()
+    return _commit_prepared(db, prepared, fail_after=fail_after, published=published)
 
-    previous_autocommit = db.autocommit
-    writes = 0
 
-    def execute(query: str, params: Mapping[str, Any]) -> None:
-        nonlocal writes
-        db.execute(query, dict(params))
-        writes += 1
-        if fail_after is not None and writes >= fail_after:
-            raise RuntimeError("injected import failure")
-
-    try:
-        db.autocommit = False
-        params = {"project_id": project_id}
-        execute(
-            "MATCH (n:CFEntity {project_id: $project_id}) "
-            "SET n.current = false",
-            params,
-        )
-        execute(
-            "MATCH ()-[r:CF_RELATES {project_id: $project_id}]->() "
-            "SET r.active = false",
-            params,
-        )
-        execute(
-            "MATCH ()-[r:CF_EVIDENCE {project_id: $project_id}]->() "
-            "SET r.active = false",
-            params,
-        )
-        execute(
-            "MATCH (s:CFExtractionSnapshot {project_id: $project_id}) "
-            "SET s.current = false",
-            params,
-        )
-        execute(
-            "MERGE (s:CFExtractionSnapshot {key: $snapshot_key}) "
-            "SET s.project_id = $project_id, s.snapshot_id = $snapshot_id, "
-            "s.graphify_version = $graphify_version, s.current = true",
-            {
-                **params,
-                "snapshot_key": prepared.snapshot_key,
-                "snapshot_id": prepared.snapshot_id,
-                "graphify_version": prepared.graphify_version,
-            },
-        )
-
-        for source in sources.values():
-            ref, size = published[source.sha256]
-            execute(
-                "MERGE (s:CFSourceRevision {key: $source_key}) "
-                "SET s.project_id = $project_id, s.source_file = $source_file, "
-                "s.sha256 = $sha256, s.revision_id = $revision_id, "
-                "s.archive_ref = $archive_ref, s.archive_size = $archive_size",
-                {
-                    **params,
-                    "source_key": _key(
-                        "source", project_id, source.revision_id
-                    ),
-                    "source_file": source.source_file,
-                    "sha256": source.sha256,
-                    "revision_id": source.revision_id,
-                    "archive_ref": ref,
-                    "archive_size": size,
-                },
-            )
-
-        for node in prepared.nodes:
-            source_key = _key("source", project_id, node.source.revision_id)
-            execute(
-                "MERGE (n:CFEntity {key: $node_key}) "
-                "SET n.project_id = $project_id, n.entity_id = $entity_id, "
-                "n.label = $label, n.current = true, n.current_snapshot = $snapshot_id "
-                "WITH n "
-                "MATCH (s:CFSourceRevision {key: $source_key}) "
-                "MERGE (n)-[p:CF_EVIDENCE {key: $evidence_key}]->(s) "
-                "SET p.project_id = $project_id, p.snapshot_id = $snapshot_id, "
-                "p.source_location = $source_location, p.active = true",
-                {
-                    **params,
-                    "node_key": node.node_key,
-                    "entity_id": node.node_id,
-                    "label": node.label,
-                    "snapshot_id": prepared.snapshot_id,
-                    "source_key": source_key,
-                    "evidence_key": _key(
-                        "evidence", project_id, node.node_key, source_key
-                    ),
-                    "source_location": node.source.source_location,
-                },
-            )
-
-        for link in prepared.links:
-            execute(
-                "MATCH (a:CFEntity {key: $source_key}) "
-                "MATCH (b:CFEntity {key: $target_key}) "
-                "MERGE (a)-[r:CF_RELATES {key: $edge_key}]->(b) "
-                "SET r.project_id = $project_id, r.relationship_id = $relationship_id, "
-                "r.relation = $relation, r.snapshot_id = $snapshot_id, "
-                "r.source_revision_id = $source_revision_id, "
-                "r.source_file = $source_file, r.source_location = $source_location, "
-                "r.confidence = $confidence, r.confidence_score = $confidence_score, "
-                "r.context = $context, r.weight = $weight, r.active = true",
-                {
-                    **params,
-                    "source_key": link.source_key,
-                    "target_key": link.target_key,
-                    "edge_key": link.edge_key,
-                    "relationship_id": link.relationship_id,
-                    "relation": link.relation,
-                    "snapshot_id": prepared.snapshot_id,
-                    "source_revision_id": link.source.revision_id,
-                    "source_file": link.source.source_file,
-                    "source_location": link.source.source_location,
-                    "confidence": link.confidence,
-                    "confidence_score": link.confidence_score,
-                    "context": link.context,
-                    "weight": link.weight,
-                },
-            )
-
-        db.commit()
-    except Exception as exc:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        raise ArchiveError(
-            f"graph commit failed after archive publication; reconciliation "
-            f"required: {exc}",
-            "GRAPH_COMMIT_FAILURE",
-        ) from exc
-    finally:
-        db.autocommit = previous_autocommit
-
-    return ImportResult(
-        project_id=project_id,
-        snapshot_id=prepared.snapshot_id,
-        node_count=len(prepared.nodes),
-        link_count=len(prepared.links),
-        source_revision_count=len(sources),
-    )
+def _validate_archive_roots(archive, source_root):
+    root = archive.root.resolve()
+    source = Path(source_root).resolve()
+    if root == source or root in source.parents or source in root.parents:
+        raise ArchiveError("source and archive roots overlap", "INVALID_REFERENCE")
+    if not root.is_dir():
+        raise ArchiveError("archive root must already exist", "INVALID_REFERENCE")
+    for directory in (root, *root.parents):
+        marker = directory / ".git"
+        if marker.is_file() or ((marker / "HEAD").is_file() and (marker / "objects").is_dir()):
+            raise ArchiveError("archive root is inside a Git checkout", "INVALID_REFERENCE")
 
 
 def import_graph(
@@ -778,8 +636,11 @@ def import_graph(
     if isinstance(payload, Path):
         payload = load_export(payload)
 
+    if archive is not None:
+        _validate_archive_roots(archive, source_root)
+
     staging_sink: Optional[_StagingSink] = (
-        _StagingSink(archive) if archive is not None else None
+        _StagingSink(archive, _text(project_id, "project_id")) if archive is not None else None
     )
     try:
         prepared = _prepare_import(
@@ -809,7 +670,13 @@ def import_graph(
                 _discard_quietly(capture)
         raise
 
+    return _commit_prepared(db, prepared, fail_after=fail_after)
+
+
+def _commit_prepared(db, prepared, *, fail_after, published=None):
+    """One graph transaction for both legacy and archive-backed imports."""
     previous_autocommit = db.autocommit
+    restore_autocommit = True
     db.autocommit = False
     writes = 0
 
@@ -861,12 +728,19 @@ def import_graph(
             sources[link.source.revision_id] = link.source
 
         for source in sources.values():
+            metadata_query = ""
+            metadata_params = {}
+            if published is not None:
+                ref, size = published[source.sha256]
+                metadata_query = ", s.archive_ref = $archive_ref, s.archive_size = $archive_size"
+                metadata_params = {"archive_ref": ref, "archive_size": size}
             execute(
                 "MERGE (s:CFSourceRevision {key: $source_key}) "
                 "SET s.project_id = $project_id, s.source_file = $source_file, "
-                "s.sha256 = $sha256, s.revision_id = $revision_id",
+                "s.sha256 = $sha256, s.revision_id = $revision_id" + metadata_query,
                 {
                     **params,
+                    **metadata_params,
                     "source_key": _key(
                         "source", prepared.project_id, source.revision_id
                     ),
@@ -931,11 +805,23 @@ def import_graph(
             )
 
         db.commit()
-    except Exception:
-        db.rollback()
+    except BaseException as exc:
+        try:
+            db.rollback()
+        except BaseException as rollback_error:
+            restore_autocommit = False
+            exc.add_note(f"rollback failed: {rollback_error}; connection must be discarded or explicitly recovered")
+            if published is not None:
+                raise ArchiveError(f"graph failure: {exc}; rollback failed: {rollback_error}; reconciliation required",
+                                   "GRAPH_COMMIT_FAILURE") from exc
+            raise exc
+        if published is not None:
+            raise ArchiveError(f"graph commit failed; reconciliation required: {exc}",
+                               "GRAPH_COMMIT_FAILURE") from exc
         raise
     finally:
-        db.autocommit = previous_autocommit
+        if restore_autocommit:
+            db.autocommit = previous_autocommit
 
     return ImportResult(
         project_id=prepared.project_id,
