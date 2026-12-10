@@ -104,6 +104,7 @@ class ErrorCode(_WireEnum):
     STALE_STEP = "STALE_STEP"
     REQUIRED_UNAVAILABLE = "REQUIRED_UNAVAILABLE"
     REQUIRED_OVER_BUDGET = "REQUIRED_OVER_BUDGET"
+    OVER_BUDGET = "OVER_BUDGET"
     PACK_OVERHEAD = "PACK_OVERHEAD"
     COUNTER_ERROR = "COUNTER_ERROR"
     BLOCKED_STATE = "BLOCKED_STATE"
@@ -630,6 +631,7 @@ class RefreshRequest:
             _fail(ErrorCode.INVALID_INPUT)
         _counter(self.base_revision)
         _counter(self.step)
+        _require_enum(self.kind, OperationKind)
         if self.kind not in (OperationKind.REFRESH, OperationKind.RECOVER):
             _fail(ErrorCode.INVALID_INPUT)
         keys = _require_tuple(self.keys)
@@ -769,11 +771,11 @@ class FocusState:
                 _fail(ErrorCode.UNKNOWN_REFERENCE)
             for key, reason in self.last_receipt.rejected:
                 _validate_key_context(key, self.context)
-                if reason is ErrorCode.SOURCE_INVALID:
+                if self.last_receipt.outcome is Outcome.APPLIED and reason is ErrorCode.SOURCE_INVALID:
                     item = next(item for item in items if item.key == key)
                     if item.integrity is not Integrity.INVALID:
                         _fail(ErrorCode.INVALID_INPUT)
-                if reason is ErrorCode.APPLICABILITY_MISMATCH:
+                if self.last_receipt.outcome is Outcome.APPLIED and reason is ErrorCode.APPLICABILITY_MISMATCH:
                     item = next(item for item in items if item.key == key)
                     if item.applicability is not Applicability.MISMATCH:
                         _fail(ErrorCode.INVALID_INPUT)
@@ -879,13 +881,18 @@ def normalize_request_body(request: FocusRequest | RefreshRequest) -> dict[str, 
         return {"incoming": incoming, "priority_changes": changes}
     key_map = {key: key for key in request.keys}
     normalized_keys = tuple(sorted(key_map, key=lambda key: key.as_tuple()))
+    if any(resolution.key not in key_map for resolution in request.resolutions):
+        _fail(ErrorCode.RESOLUTION_SET_MISMATCH)
     resolution_map: dict[CandidateKey, ResolveResult] = {}
     for resolution in request.resolutions:
         old = resolution_map.get(resolution.key)
         if old is not None and old != resolution:
             _fail(ErrorCode.CONFLICTING_REFERENCE)
         resolution_map[resolution.key] = resolution
-    normalized_resolutions = tuple(sorted(resolution_map.values(), key=lambda result: result.key.as_tuple()))
+    normalized_resolutions = tuple(
+        resolution_map.get(key) or ResolveResult(request.context, key, ResolveStatus.MISSING, None, None, None, None)
+        for key in normalized_keys
+    )
     return {"keys": normalized_keys, "resolutions": normalized_resolutions}
 
 

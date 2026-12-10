@@ -33,6 +33,7 @@ from src.memory.working_contracts import (
     TransitionReceipt,
     WorkingMemoryError,
     canonical_json,
+    normalize_request_body,
     request_digest,
 )
 
@@ -418,6 +419,73 @@ class WorkingFocusAcceptance(unittest.TestCase):
 
         result = transition(self.state, request, apply=future_apply)
         self.assertEqual(result.state.revision, 1)
+
+    def test_shared_blocked_source_invalid_retains_verified_catalog(self):
+        item = self.item("verified", tier=PriorityTier.REQUIRED)
+        state = self.apply(incoming=(item,)).state
+        missing = ResolveResult(self.context, item.key, ResolveStatus.INVALID, None, None, None, None)
+        request = RefreshRequest(self.context, state.revision, 1, OperationKind.REFRESH, (item.key,), (missing,))
+
+        def block(old, body, req):
+            return old.items, True, ((item.key, ErrorCode.SOURCE_INVALID),), Outcome.BLOCKED
+
+        result = transition(state, request, apply=block)
+        self.assertEqual(result.state.items, state.items)
+        self.assertEqual(result.state.blocked_reasons, ((item.key, ErrorCode.SOURCE_INVALID),))
+        self.assertEqual(transition(result.state, request, apply=block), result)
+        with self.assertRaises(WorkingMemoryError):
+            FocusState(self.context, result.state.revision, 1, state.items, False, (), result.receipt)
+
+    def test_shared_refresh_kind_requires_enum(self):
+        item = self.item("known")
+        for kind in ("REFRESH", "RECOVER", "BOGUS", None):
+            with self.subTest(kind=kind):
+                with self.assertRaises(WorkingMemoryError) as caught:
+                    RefreshRequest(self.context, 0, 0, kind, (item.key,), ())
+                self.assertEqual(caught.exception.code, ErrorCode.INVALID_INPUT)
+
+    def test_shared_missing_resolution_digest_and_extra_rejected_before_replay(self):
+        item = self.item("known")
+        second = self.item("extra")
+        missing = ResolveResult(self.context, item.key, ResolveStatus.MISSING, None, None, None, None)
+        omitted = RefreshRequest(self.context, 0, 0, OperationKind.REFRESH, (item.key,), ())
+        explicit = RefreshRequest(self.context, 0, 0, OperationKind.REFRESH, (item.key,), (missing,))
+        self.assertEqual(normalize_request_body(omitted), normalize_request_body(explicit))
+        self.assertEqual(request_digest(omitted), request_digest(explicit))
+        extra_result = ResolveResult(self.context, second.key, ResolveStatus.MISSING, None, None, None, None)
+        extra = RefreshRequest(self.context, 0, 0, OperationKind.REFRESH, (item.key,), (missing, extra_result))
+        accepted = transition(self.state, omitted, apply=lambda *_: ((), False, (), Outcome.APPLIED))
+        self.assertEqual(transition(accepted.state, explicit, apply=lambda *_: ((), False, (), Outcome.APPLIED)), accepted)
+        with self.assertRaises(WorkingMemoryError) as caught:
+            transition(accepted.state, extra, apply=lambda *_: ((), False, (), Outcome.APPLIED))
+        self.assertEqual(caught.exception.code, ErrorCode.RESOLUTION_SET_MISMATCH)
+
+    def test_shared_over_budget_reason(self):
+        self.assertEqual(ErrorCode.OVER_BUDGET.value, "OVER_BUDGET")
+
+    def test_f14_catalog_count_aggregate_overflow_and_request_exact_boundary(self):
+        items = tuple(self.item(f"item-{n}") for n in range(129))
+        self.assertEqual(len(self.apply(incoming=items[:128]).state.items), 128)
+        with self.assertRaises(WorkingMemoryError) as caught:
+            self.apply(incoming=items)
+        self.assertEqual(caught.exception.code, ErrorCode.LIMIT_EXCEEDED)
+        first = self.apply(incoming=items[:128]).state
+        with self.assertRaises(WorkingMemoryError) as caught:
+            self.apply(first, incoming=(items[128],), step=1)
+        self.assertEqual(caught.exception.code, ErrorCode.LIMIT_EXCEEDED)
+        oversized = tuple(self.item(f"large-{n}", text="x" * 16384) for n in range(17))
+        with self.assertRaises(WorkingMemoryError) as caught:
+            self.request(incoming=oversized)
+        self.assertEqual(caught.exception.code, ErrorCode.LIMIT_EXCEEDED)
+        request = self.request(incoming=(self.item("one"),))
+        raw_wire = ["wm-operation/v1.1", request.context, request.kind, request.base_revision, request.step, request.to_wire()]
+        exact = len(canonical_json(raw_wire).encode("utf-8"))
+        with patch("src.memory.working_contracts.MAX_REQUEST_BYTES", exact):
+            self.assertEqual(len(request_digest(request)), 64)
+        with patch("src.memory.working_contracts.MAX_REQUEST_BYTES", exact - 1):
+            with self.assertRaises(WorkingMemoryError) as caught:
+                request_digest(request)
+        self.assertEqual(caught.exception.code, ErrorCode.LIMIT_EXCEEDED)
 
 
 if __name__ == "__main__":
