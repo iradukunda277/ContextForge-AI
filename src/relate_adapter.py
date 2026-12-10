@@ -15,11 +15,13 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Optional
 
-from src.evidence_archive import ArchiveError
-
-
-class ImportValidationError(ValueError):
-    """Raised when an extraction cannot be safely admitted to Relate."""
+from src.evidence_archive import ArchiveError, read_archived_source
+from src import snapshot_membership as snapshots
+from src.snapshot_membership import (
+    ImportValidationError, finite_number, get_snapshot, snapshot_nodes,
+    snapshot_relationships, SnapshotConflictError, SnapshotIntegrityError,
+    LegacySnapshotError, SnapshotNotFoundError,
+)
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,7 @@ class PreparedLink:
     confidence_score: Optional[float]
     context: Optional[str]
     weight: Optional[float]
+    implicit_identity: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +74,10 @@ class ImportResult:
     node_count: int
     link_count: int
     source_revision_count: int
+    reused: bool = False
+    batch_digest: Optional[str] = None
+    parent_snapshot_id: Optional[str] = None
+    sequence: Optional[int] = None
 
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -319,6 +326,7 @@ def _prepare_import(
     source_root: Path,
     expected_hashes: Optional[Mapping[str, str]] = None,
     staging_sink: Optional[_StagingSink] = None,
+    defer_endpoints: bool = False,
 ) -> PreparedImport:
     """Shared preparation body. ``staging_sink`` injects archival capture
     into the single observation loop (archived imports only); ``None``
@@ -368,7 +376,7 @@ def _prepare_import(
             raise ImportValidationError(f"link[{index}] must be an object")
         source_id = _text(raw.get("source"), f"link[{index}].source")
         target_id = _text(raw.get("target"), f"link[{index}].target")
-        if source_id not in node_ids or target_id not in node_ids:
+        if not defer_endpoints and (source_id not in node_ids or target_id not in node_ids):
             raise ImportValidationError(
                 f"link[{index}] has missing endpoint: {source_id!r} -> {target_id!r}"
             )
@@ -427,9 +435,11 @@ def _prepare_import(
                 relation=relation,
                 source=source,
                 confidence=confidence,
-                confidence_score=float(score) if score is not None else None,
+                confidence_score=finite_number(score, "confidence_score"),
                 context=context,
-                weight=float(weight) if weight is not None else None,
+                weight=finite_number(weight, "weight"),
+                implicit_identity=(snapshots.canonical([source_id, target_id, relation, source.source_file, source.source_location])
+                                   if supplied_id is None else None),
             )
         )
 
@@ -562,6 +572,8 @@ def _run_archived_import(
     source_root: Path,
     *,
     fail_after: Optional[int],
+    mode: str,
+    expected_parent: Optional[str],
 ) -> ImportResult:
     """ARCH v1 pipeline §9 A–D: capture is already complete and validated;
     preflight, publish every distinct object, then commit the graph with
@@ -587,6 +599,15 @@ def _run_archived_import(
 
     existing = _preflight_archive(db, prepared)
     _check_metadata_conflicts(existing, expected)
+    target = snapshots.prepare_snapshot(db, prepared, mode, expected_parent)
+    if target.reused:
+        for revision_id in captures:
+            if revision_id not in existing:
+                raise snapshots.SnapshotConflictError("same-ID archive upgrade forbidden; use a new snapshot ID for ARCH backfill")
+            read_archived_source(db, archive, project_id=project_id, revision_id=revision_id)
+        for capture in staging_sink.captures.values():
+            capture.discard()
+        return snapshots.receipt(prepared, target)
 
     published: dict[str, tuple[str, int]] = {}
     for revision_id in sorted(captures):
@@ -598,7 +619,7 @@ def _run_archived_import(
             published[sha256] = (obj.reference, obj.size)
     for capture in staging_sink.captures.values():
         capture.discard()
-    return _commit_prepared(db, prepared, fail_after=fail_after, published=published)
+    return _commit_prepared(db, prepared, fail_after=fail_after, published=published, snapshot_plan=target)
 
 
 def _validate_archive_roots(archive, source_root):
@@ -624,14 +645,24 @@ def import_graph(
     expected_hashes: Optional[Mapping[str, str]] = None,
     fail_after: Optional[int] = None,
     archive: Optional[Any] = None,
+    mode: str = "FULL",
+    expected_parent_snapshot_id: Optional[str] = None,
 ) -> ImportResult:
     """Validate then atomically import one complete Graphify snapshot.
 
     With ``archive`` (an :class:`EvidenceArchive`), the exact original bytes
     of every observed source are captured into the immutable
     content-addressable archive and published before any graph mutation;
-    legacy imports without ``archive`` remain fully compatible.
+    imports without ``archive`` preserve unarchived source metadata.
+    Fresh projects use SNAP v1.1; writes to unversioned projects fail closed.
     """
+
+    if mode not in ("FULL", "INCREMENTAL"):
+        raise ImportValidationError("mode must be FULL or INCREMENTAL")
+    if fail_after is not None and (type(fail_after) is not int or fail_after < 1):
+        raise ImportValidationError("fail_after must be a positive integer or None")
+    if expected_parent_snapshot_id is not None:
+        expected_parent_snapshot_id = _text(expected_parent_snapshot_id, "expected_parent_snapshot_id")
 
     if isinstance(payload, Path):
         payload = load_export(payload)
@@ -650,17 +681,13 @@ def import_graph(
             source_root=source_root,
             expected_hashes=expected_hashes,
             staging_sink=staging_sink,
+            defer_endpoints=(mode == "INCREMENTAL"),
         )
-
-        if fail_after is not None and (
-            not isinstance(fail_after, int) or fail_after < 1
-        ):
-            raise ValueError("fail_after must be a positive integer or None")
 
         if staging_sink is not None:
             result = _run_archived_import(
                 db, prepared, archive, staging_sink, source_root,
-                fail_after=fail_after,
+                fail_after=fail_after, mode=mode, expected_parent=expected_parent_snapshot_id,
             )
             return result
     except BaseException:
@@ -670,11 +697,14 @@ def import_graph(
                 _discard_quietly(capture)
         raise
 
-    return _commit_prepared(db, prepared, fail_after=fail_after)
+    target = snapshots.prepare_snapshot(db, prepared, mode, expected_parent_snapshot_id)
+    if target.reused:
+        return snapshots.receipt(prepared, target)
+    return _commit_prepared(db, prepared, fail_after=fail_after, snapshot_plan=target)
 
 
-def _commit_prepared(db, prepared, *, fail_after, published=None):
-    """One graph transaction for both legacy and archive-backed imports."""
+def _commit_prepared(db, prepared, *, fail_after, published=None, snapshot_plan=None):
+    """One graph transaction for both unarchived and archive-backed SNAP imports."""
     previous_autocommit = db.autocommit
     restore_autocommit = True
     db.autocommit = False
@@ -688,122 +718,7 @@ def _commit_prepared(db, prepared, *, fail_after, published=None):
             raise RuntimeError("injected import failure")
 
     try:
-        params = {"project_id": prepared.project_id}
-        execute(
-            "MATCH (n:CFEntity {project_id: $project_id}) "
-            "SET n.current = false",
-            params,
-        )
-        execute(
-            "MATCH ()-[r:CF_RELATES {project_id: $project_id}]->() "
-            "SET r.active = false",
-            params,
-        )
-        execute(
-            "MATCH ()-[r:CF_EVIDENCE {project_id: $project_id}]->() "
-            "SET r.active = false",
-            params,
-        )
-        execute(
-            "MATCH (s:CFExtractionSnapshot {project_id: $project_id}) "
-            "SET s.current = false",
-            params,
-        )
-        execute(
-            "MERGE (s:CFExtractionSnapshot {key: $snapshot_key}) "
-            "SET s.project_id = $project_id, s.snapshot_id = $snapshot_id, "
-            "s.graphify_version = $graphify_version, s.current = true",
-            {
-                **params,
-                "snapshot_key": prepared.snapshot_key,
-                "snapshot_id": prepared.snapshot_id,
-                "graphify_version": prepared.graphify_version,
-            },
-        )
-
-        sources: dict[str, SourceRevision] = {}
-        for node in prepared.nodes:
-            sources[node.source.revision_id] = node.source
-        for link in prepared.links:
-            sources[link.source.revision_id] = link.source
-
-        for source in sources.values():
-            metadata_query = ""
-            metadata_params = {}
-            if published is not None:
-                ref, size = published[source.sha256]
-                metadata_query = ", s.archive_ref = $archive_ref, s.archive_size = $archive_size"
-                metadata_params = {"archive_ref": ref, "archive_size": size}
-            execute(
-                "MERGE (s:CFSourceRevision {key: $source_key}) "
-                "SET s.project_id = $project_id, s.source_file = $source_file, "
-                "s.sha256 = $sha256, s.revision_id = $revision_id" + metadata_query,
-                {
-                    **params,
-                    **metadata_params,
-                    "source_key": _key(
-                        "source", prepared.project_id, source.revision_id
-                    ),
-                    "source_file": source.source_file,
-                    "sha256": source.sha256,
-                    "revision_id": source.revision_id,
-                },
-            )
-
-        for node in prepared.nodes:
-            source_key = _key("source", prepared.project_id, node.source.revision_id)
-            execute(
-                "MERGE (n:CFEntity {key: $node_key}) "
-                "SET n.project_id = $project_id, n.entity_id = $entity_id, "
-                "n.label = $label, n.current = true, n.current_snapshot = $snapshot_id "
-                "WITH n "
-                "MATCH (s:CFSourceRevision {key: $source_key}) "
-                "MERGE (n)-[p:CF_EVIDENCE {key: $evidence_key}]->(s) "
-                "SET p.project_id = $project_id, p.snapshot_id = $snapshot_id, "
-                "p.source_location = $source_location, p.active = true",
-                {
-                    **params,
-                    "node_key": node.node_key,
-                    "entity_id": node.node_id,
-                    "label": node.label,
-                    "snapshot_id": prepared.snapshot_id,
-                    "source_key": source_key,
-                    "evidence_key": _key(
-                        "evidence", prepared.project_id, node.node_key, source_key
-                    ),
-                    "source_location": node.source.source_location,
-                },
-            )
-
-        for link in prepared.links:
-            execute(
-                "MATCH (a:CFEntity {key: $source_key}) "
-                "MATCH (b:CFEntity {key: $target_key}) "
-                "MERGE (a)-[r:CF_RELATES {key: $edge_key}]->(b) "
-                "SET r.project_id = $project_id, r.relationship_id = $relationship_id, "
-                "r.relation = $relation, r.snapshot_id = $snapshot_id, "
-                "r.source_revision_id = $source_revision_id, "
-                "r.source_file = $source_file, r.source_location = $source_location, "
-                "r.confidence = $confidence, r.confidence_score = $confidence_score, "
-                "r.context = $context, r.weight = $weight, r.active = true",
-                {
-                    **params,
-                    "source_key": link.source_key,
-                    "target_key": link.target_key,
-                    "edge_key": link.edge_key,
-                    "relationship_id": link.relationship_id,
-                    "relation": link.relation,
-                    "snapshot_id": prepared.snapshot_id,
-                    "source_revision_id": link.source.revision_id,
-                    "source_file": link.source.source_file,
-                    "source_location": link.source.source_location,
-                    "confidence": link.confidence,
-                    "confidence_score": link.confidence_score,
-                    "context": link.context,
-                    "weight": link.weight,
-                },
-            )
-
+        snapshots.write_graph(execute, prepared, snapshot_plan, published)
         db.commit()
     except BaseException as exc:
         try:
@@ -823,14 +738,7 @@ def _commit_prepared(db, prepared, *, fail_after, published=None):
         if restore_autocommit:
             db.autocommit = previous_autocommit
 
-    return ImportResult(
-        project_id=prepared.project_id,
-        snapshot_id=prepared.snapshot_id,
-        node_count=len(prepared.nodes),
-        link_count=len(prepared.links),
-        source_revision_count=len({n.source.revision_id for n in prepared.nodes}
-                                  | {l.source.revision_id for l in prepared.links}),
-    )
+    return snapshots.receipt(prepared, snapshot_plan)
 
 
 CURRENT_RELATIONSHIPS = """
@@ -852,8 +760,14 @@ ORDER BY snapshot, source, relation, target
 
 
 def current_relationships(db: Any, project_id: str) -> list[dict[str, Any]]:
+    result = snapshots.relationship_projection(db, project_id)
+    if result is not None:
+        return result
     return [dict(row) for row in db.execute(CURRENT_RELATIONSHIPS, {"project_id": project_id}).fetchall()]
 
 
 def historical_relationships(db: Any, project_id: str) -> list[dict[str, Any]]:
+    result = snapshots.relationship_projection(db, project_id, historical=True)
+    if result is not None:
+        return result
     return [dict(row) for row in db.execute(HISTORICAL_RELATIONSHIPS, {"project_id": project_id}).fetchall()]
