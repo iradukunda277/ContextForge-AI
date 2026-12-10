@@ -500,8 +500,7 @@ class Pack:
         if not isinstance(self.rendered, str):
             _fail(ErrorCode.INVALID_INPUT)
         try:
-            if len(self.rendered.encode("utf-8", "strict")) > MAX_REQUEST_BYTES:
-                _fail(ErrorCode.LIMIT_EXCEEDED)
+            self.rendered.encode("utf-8", "strict")
         except UnicodeEncodeError:
             _fail(ErrorCode.INVALID_INPUT)
         selected = _require_tuple(self.selected_keys)
