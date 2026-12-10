@@ -24,6 +24,7 @@ MAX_PRIORITY_CHANGES = 128
 MAX_REQUEST_KEYS = 128
 MAX_CATALOG_BYTES = 256 * 1024
 MAX_REQUEST_BYTES = 1024 * 1024
+_LOCATOR_RE = re.compile(r"^L([0-9]+)(?:-L([0-9]+))?(?::.*)?$")
 
 
 class _WireEnum(str, Enum):
@@ -44,14 +45,14 @@ class OccurrenceKind(_WireEnum):
     SYNTHETIC = "SYNTHETIC"
 
 
-class PriorityTier(_WireEnum):
-    REQUIRED = "REQUIRED"
-    RELEVANT = "RELEVANT"
-    BACKGROUND = "BACKGROUND"
+class PriorityTier(Enum):
+    REQUIRED = 0
+    RELEVANT = 1
+    BACKGROUND = 2
 
     @property
     def value_index(self) -> int:
-        return (self.REQUIRED, self.RELEVANT, self.BACKGROUND).index(self)
+        return self.value
 
 
 class Integrity(_WireEnum):
@@ -68,6 +69,23 @@ class Applicability(_WireEnum):
 
 class OperationKind(_WireEnum):
     FOCUS = "FOCUS"
+    REFRESH = "REFRESH"
+    RECOVER = "RECOVER"
+
+
+class BudgetUnit(_WireEnum):
+    UTF8_BYTE = "UTF8_BYTE"
+    TOKEN = "TOKEN"
+
+
+class ResolveStatus(_WireEnum):
+    FOUND = "FOUND"
+    MISSING = "MISSING"
+    INVALID = "INVALID"
+    UNAVAILABLE = "UNAVAILABLE"
+
+
+ResolutionStatus = ResolveStatus
 
 
 class Outcome(_WireEnum):
@@ -156,6 +174,22 @@ def _digest(value: Any) -> str:
     if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
         _fail(ErrorCode.INVALID_INPUT)
     return value
+
+
+def _locator_bounds(literal: str) -> tuple[int, int]:
+    match = _LOCATOR_RE.fullmatch(literal)
+    if match is None:
+        _fail(ErrorCode.INVALID_INPUT)
+    start_text = match.group(1)
+    end_text = match.group(2) or start_text
+    try:
+        start = int(start_text, 10)
+        end = int(end_text, 10)
+    except (TypeError, ValueError, OverflowError):
+        _fail(ErrorCode.INVALID_INPUT)
+    if start < 1 or end < start:
+        _fail(ErrorCode.INVALID_INPUT)
+    return start, end
 
 
 def _require_tuple(value: Any) -> tuple:
@@ -255,10 +289,13 @@ class EvidenceKey:
         kind = _require_enum(self.locator_kind, LocatorKind)
         if kind is LocatorKind.PAGE:
             _fail(ErrorCode.UNSUPPORTED_LOCATOR)
-        _strict_string(self.locator_literal)
+        literal = _strict_string(self.locator_literal)
         start = _counter(self.start)
         end = _counter(self.end)
         if start < 1 or end < 1 or start > end:
+            _fail(ErrorCode.INVALID_INPUT)
+        parsed_start, parsed_end = _locator_bounds(literal)
+        if (start, end) != (parsed_start, parsed_end):
             _fail(ErrorCode.INVALID_INPUT)
         _digest(self.source_sha256)
 
@@ -320,6 +357,12 @@ class CandidateKey:
         return {"evidence": self.evidence.to_wire(), "occurrence": self.occurrence.to_wire()}
 
 
+def _validate_key_context(key: CandidateKey, context: ContextKey) -> None:
+    project_id = context.task.scope.project_id
+    if key.occurrence.project_id != project_id or key.evidence.project_id != project_id:
+        _fail(ErrorCode.SCOPE_MISMATCH)
+
+
 @dataclass(frozen=True, slots=True)
 class FocusItem:
     context: ContextKey
@@ -335,9 +378,7 @@ class FocusItem:
     def __post_init__(self) -> None:
         if not isinstance(self.context, ContextKey) or not isinstance(self.key, CandidateKey):
             _fail(ErrorCode.INVALID_INPUT)
-        project_id = self.context.task.scope.project_id
-        if self.key.occurrence.project_id != project_id or self.key.evidence.project_id != project_id:
-            _fail(ErrorCode.SCOPE_MISMATCH)
+        _validate_key_context(self.key, self.context)
         text = _text(self.text)
         if hashlib.sha256(text.encode("utf-8")).hexdigest() != self.excerpt_sha256:
             _fail(ErrorCode.INVALID_INPUT)
@@ -362,6 +403,145 @@ class FocusItem:
             "text": self.text,
             "tier": self.tier.value,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetSpec:
+    unit: BudgetUnit
+    budget: int
+    reserve: int
+    fixed_overhead: int
+    counter_id: str
+
+    def __post_init__(self) -> None:
+        _require_enum(self.unit, BudgetUnit)
+        budget = _counter(self.budget)
+        reserve = _counter(self.reserve)
+        overhead = _counter(self.fixed_overhead)
+        _strict_string(self.counter_id)
+        if reserve + overhead > budget:
+            _fail(ErrorCode.INVALID_INPUT)
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "budget": self.budget,
+            "counter_id": self.counter_id,
+            "fixed_overhead": self.fixed_overhead,
+            "reserve": self.reserve,
+            "unit": self.unit.value,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ResolveResult:
+    context: ContextKey
+    key: CandidateKey
+    status: ResolveStatus
+    text: str | None
+    excerpt_sha256: str | None
+    integrity: Integrity | None
+    applicability: Applicability | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.context, ContextKey) or not isinstance(self.key, CandidateKey):
+            _fail(ErrorCode.INVALID_INPUT)
+        _validate_key_context(self.key, self.context)
+        status = _require_enum(self.status, ResolveStatus)
+        if status is ResolveStatus.FOUND:
+            if self.text is None or self.excerpt_sha256 is None:
+                _fail(ErrorCode.INVALID_INPUT)
+            text = _text(self.text)
+            _digest(self.excerpt_sha256)
+            if hashlib.sha256(text.encode("utf-8")).hexdigest() != self.excerpt_sha256:
+                _fail(ErrorCode.INVALID_INPUT)
+            _require_enum(self.integrity, Integrity)
+            _require_enum(self.applicability, Applicability)
+        elif any(value is not None for value in (self.text, self.excerpt_sha256, self.integrity, self.applicability)):
+            _fail(ErrorCode.INVALID_INPUT)
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "applicability": self.applicability,
+            "context": self.context,
+            "excerpt_sha256": self.excerpt_sha256,
+            "integrity": self.integrity,
+            "key": self.key,
+            "status": self.status.value,
+            "text": self.text,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class Pack:
+    context: ContextKey
+    state_revision: int
+    state_digest: str
+    policy_version: str
+    spec: BudgetSpec
+    available: int
+    used: int
+    rendered: str
+    selected_keys: tuple[CandidateKey, ...]
+    omitted: tuple[tuple[CandidateKey, ErrorCode], ...]
+    pack_digest: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.context, ContextKey) or not isinstance(self.spec, BudgetSpec):
+            _fail(ErrorCode.INVALID_INPUT)
+        _counter(self.state_revision)
+        _digest(self.state_digest)
+        if self.policy_version != POLICY_VERSION:
+            _fail(ErrorCode.INVALID_INPUT)
+        available = _counter(self.available)
+        used = _counter(self.used)
+        if used > available:
+            _fail(ErrorCode.INVALID_INPUT)
+        if not isinstance(self.rendered, str):
+            _fail(ErrorCode.INVALID_INPUT)
+        try:
+            if len(self.rendered.encode("utf-8", "strict")) > MAX_REQUEST_BYTES:
+                _fail(ErrorCode.LIMIT_EXCEEDED)
+        except UnicodeEncodeError:
+            _fail(ErrorCode.INVALID_INPUT)
+        selected = _require_tuple(self.selected_keys)
+        for key in selected:
+            if not isinstance(key, CandidateKey):
+                _fail(ErrorCode.INVALID_INPUT)
+            _validate_key_context(key, self.context)
+        omitted = _require_tuple(self.omitted)
+        omitted_keys = []
+        for entry in omitted:
+            if not isinstance(entry, tuple) or len(entry) != 2 or not isinstance(entry[0], CandidateKey):
+                _fail(ErrorCode.INVALID_INPUT)
+            _validate_key_context(entry[0], self.context)
+            _require_enum(entry[1], ErrorCode)
+            omitted_keys.append(entry[0].as_tuple())
+        if len(set(omitted_keys)) != len(omitted_keys) or omitted_keys != sorted(omitted_keys):
+            _fail(ErrorCode.INVALID_INPUT)
+        _digest(self.pack_digest)
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "context": self.context,
+            "omitted": self.omitted,
+            "pack_digest": self.pack_digest,
+            "policy_version": self.policy_version,
+            "rendered": self.rendered,
+            "selected_keys": self.selected_keys,
+            "spec": self.spec,
+            "state_digest": self.state_digest,
+            "state_revision": self.state_revision,
+            "used": self.used,
+        }
+
+    @property
+    def omitted_keys(self) -> tuple[CandidateKey, ...]:
+        return tuple(key for key, _ in self.omitted)
+
+    @property
+    def omitted_reasons(self) -> tuple[ErrorCode, ...]:
+        return tuple(reason for _, reason in self.omitted)
 
 
 def _normalize_incoming(items: tuple[FocusItem, ...]) -> tuple[FocusItem, ...]:
@@ -414,9 +594,12 @@ class FocusRequest:
         for change in changes:
             if not isinstance(change, tuple) or len(change) != 2:
                 _fail(ErrorCode.INVALID_INPUT)
+            if not isinstance(change[0], CandidateKey) or not isinstance(change[1], PriorityTier):
+                _fail(ErrorCode.INVALID_INPUT)
         _require_enum(self.kind, OperationKind)
         if self.kind is not OperationKind.FOCUS:
             _fail(ErrorCode.INVALID_INPUT)
+        _validate_raw_request_limits(self)
 
     def to_wire(self) -> dict[str, Any]:
         return {
@@ -425,6 +608,50 @@ class FocusRequest:
             "incoming": self.incoming,
             "kind": self.kind.value,
             "priority_changes": self.priority_changes,
+            "step": self.step,
+        }
+
+    @property
+    def policy_version(self) -> str:
+        return POLICY_VERSION
+
+
+@dataclass(frozen=True, slots=True)
+class RefreshRequest:
+    context: ContextKey
+    base_revision: int
+    step: int
+    kind: OperationKind
+    keys: tuple[CandidateKey, ...]
+    resolutions: tuple[ResolveResult, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.context, ContextKey):
+            _fail(ErrorCode.INVALID_INPUT)
+        _counter(self.base_revision)
+        _counter(self.step)
+        if self.kind not in (OperationKind.REFRESH, OperationKind.RECOVER):
+            _fail(ErrorCode.INVALID_INPUT)
+        keys = _require_tuple(self.keys)
+        resolutions = _require_tuple(self.resolutions)
+        if len(keys) > MAX_REQUEST_KEYS or len(resolutions) > MAX_REQUEST_KEYS:
+            _fail(ErrorCode.LIMIT_EXCEEDED)
+        for key in keys:
+            if not isinstance(key, CandidateKey):
+                _fail(ErrorCode.INVALID_INPUT)
+            _validate_key_context(key, self.context)
+        for resolution in resolutions:
+            if not isinstance(resolution, ResolveResult) or resolution.context != self.context:
+                _fail(ErrorCode.SCOPE_MISMATCH)
+        _validate_raw_request_limits(self)
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "base_revision": self.base_revision,
+            "context": self.context,
+            "keys": self.keys,
+            "kind": self.kind.value,
+            "resolutions": self.resolutions,
             "step": self.step,
         }
 
@@ -447,10 +674,14 @@ class TransitionReceipt:
         _require_enum(self.operation_kind, OperationKind)
         _require_enum(self.outcome, Outcome)
         rejected = _require_tuple(self.rejected)
+        rejected_keys = []
         for entry in rejected:
             if not isinstance(entry, tuple) or len(entry) != 2 or not isinstance(entry[0], CandidateKey):
                 _fail(ErrorCode.INVALID_INPUT)
             _require_enum(entry[1], ErrorCode)
+            rejected_keys.append(entry[0].as_tuple())
+        if len(set(rejected_keys)) != len(rejected_keys) or rejected_keys != sorted(rejected_keys):
+            _fail(ErrorCode.INVALID_INPUT)
 
     def to_wire(self) -> dict[str, Any]:
         return {
@@ -461,6 +692,14 @@ class TransitionReceipt:
             "rejected": self.rejected,
             "request_digest": self.request_digest,
         }
+
+    @property
+    def rejected_keys(self) -> tuple[CandidateKey, ...]:
+        return tuple(key for key, _ in self.rejected)
+
+    @property
+    def rejected_reasons(self) -> tuple[ErrorCode, ...]:
+        return tuple(reason for _, reason in self.rejected)
 
 
 @dataclass(frozen=True, slots=True)
@@ -488,8 +727,13 @@ class FocusState:
         for item in items:
             if not isinstance(item, FocusItem) or item.context != self.context:
                 _fail(ErrorCode.SCOPE_MISMATCH)
+            _validate_key_context(item.key, self.context)
             if item.observed_step > item.last_focused_step or item.last_focused_step > self.step:
                 _fail(ErrorCode.INVALID_INPUT)
+            if item.tier is PriorityTier.REQUIRED and not (
+                item.integrity is Integrity.VERIFIED and item.applicability is Applicability.MATCH
+            ):
+                _fail(ErrorCode.REQUIRED_UNAVAILABLE)
             keys.append(item.key.as_tuple())
             total_bytes += len(item.text.encode("utf-8"))
         if len(set(keys)) != len(keys) or keys != sorted(keys):
@@ -497,17 +741,51 @@ class FocusState:
         if total_bytes > MAX_CATALOG_BYTES:
             _fail(ErrorCode.LIMIT_EXCEEDED)
         reasons = _require_tuple(self.blocked_reasons)
+        reason_keys = []
         for entry in reasons:
             if not isinstance(entry, tuple) or len(entry) != 2 or not isinstance(entry[0], CandidateKey):
                 _fail(ErrorCode.INVALID_INPUT)
+            _validate_key_context(entry[0], self.context)
             _require_enum(entry[1], ErrorCode)
+            if entry[0] not in {item.key for item in items}:
+                _fail(ErrorCode.UNKNOWN_REFERENCE)
+            reason_keys.append(entry[0].as_tuple())
+        if len(set(reason_keys)) != len(reason_keys) or reason_keys != sorted(reason_keys):
+            _fail(ErrorCode.INVALID_INPUT)
         if not self.blocked and reasons:
+            _fail(ErrorCode.INVALID_INPUT)
+        if self.revision == 0:
+            if self.step != 0 or items or self.blocked or reasons or self.last_receipt is not None:
+                _fail(ErrorCode.INVALID_INPUT)
+        elif self.last_receipt is None:
             _fail(ErrorCode.INVALID_INPUT)
         if self.last_receipt is not None:
             if not isinstance(self.last_receipt, TransitionReceipt) or self.last_receipt.new_revision != self.revision:
                 _fail(ErrorCode.INVALID_INPUT)
-        elif self.revision != 0:
-            _fail(ErrorCode.INVALID_INPUT)
+            if self.last_receipt.base_revision + 1 != self.revision:
+                _fail(ErrorCode.INVALID_INPUT)
+            rejected_keys = {key for key, _ in self.last_receipt.rejected}
+            if not rejected_keys.issubset({item.key for item in items}):
+                _fail(ErrorCode.UNKNOWN_REFERENCE)
+            for key, reason in self.last_receipt.rejected:
+                _validate_key_context(key, self.context)
+                if reason is ErrorCode.SOURCE_INVALID:
+                    item = next(item for item in items if item.key == key)
+                    if item.integrity is not Integrity.INVALID:
+                        _fail(ErrorCode.INVALID_INPUT)
+                if reason is ErrorCode.APPLICABILITY_MISMATCH:
+                    item = next(item for item in items if item.key == key)
+                    if item.applicability is not Applicability.MISMATCH:
+                        _fail(ErrorCode.INVALID_INPUT)
+            if self.blocked:
+                if (
+                    self.last_receipt.outcome is not Outcome.BLOCKED
+                    or not reasons
+                    or self.last_receipt.rejected != reasons
+                ):
+                    _fail(ErrorCode.INVALID_INPUT)
+            elif self.last_receipt.outcome is not Outcome.APPLIED:
+                _fail(ErrorCode.INVALID_INPUT)
 
     @classmethod
     def initial(cls, context: ContextKey) -> "FocusState":
@@ -527,6 +805,10 @@ class FocusState:
             "step": self.step,
         }
 
+    @property
+    def policy_version(self) -> str:
+        return POLICY_VERSION
+
 
 @dataclass(frozen=True, slots=True)
 class TransitionResult:
@@ -541,23 +823,78 @@ class TransitionResult:
     def ordered_keys(self) -> tuple[CandidateKey, ...]:
         return tuple(item.key for item in self.state.items)
 
+    @property
+    def policy_version(self) -> str:
+        return POLICY_VERSION
 
-def normalize_request_body(request: FocusRequest) -> dict[str, Any]:
-    if not isinstance(request, FocusRequest):
+
+def _raw_request_payload(request: FocusRequest | RefreshRequest) -> list[Any]:
+    return ["wm-operation/v1.1", request.context, request.kind, request.base_revision, request.step, request.to_wire()]
+
+
+def _validate_raw_request_limits(request: FocusRequest | RefreshRequest) -> None:
+    if isinstance(request, FocusRequest):
+        if len(request.incoming) > MAX_INCOMING_ITEMS or len(request.priority_changes) > MAX_PRIORITY_CHANGES:
+            _fail(ErrorCode.LIMIT_EXCEEDED)
+        unique: dict[CandidateKey, FocusItem] = {}
+        for item in request.incoming:
+            old = unique.get(item.key)
+            if old is not None and old != item:
+                _fail(ErrorCode.CONFLICTING_REFERENCE)
+            unique[item.key] = item
+        aggregate = sum(len(item.text.encode("utf-8")) for item in unique.values())
+    elif isinstance(request, RefreshRequest):
+        if len(request.keys) > MAX_REQUEST_KEYS or len(request.resolutions) > MAX_REQUEST_KEYS:
+            _fail(ErrorCode.LIMIT_EXCEEDED)
+        unique_resolutions: dict[CandidateKey, ResolveResult] = {}
+        for resolution in request.resolutions:
+            old = unique_resolutions.get(resolution.key)
+            if old is not None and old != resolution:
+                _fail(ErrorCode.CONFLICTING_REFERENCE)
+            unique_resolutions[resolution.key] = resolution
+        aggregate = sum(
+            len(resolution.text.encode("utf-8"))
+            for resolution in unique_resolutions.values()
+            if resolution.text is not None
+        )
+    else:
         _fail(ErrorCode.INVALID_INPUT)
-    incoming = _normalize_incoming(request.incoming)
-    changes = _normalize_changes(request.priority_changes)
-    body = {"incoming": incoming, "priority_changes": changes}
-    if len(canonical_json(body).encode("utf-8")) > MAX_REQUEST_BYTES:
+    if aggregate > MAX_CATALOG_BYTES:
         _fail(ErrorCode.LIMIT_EXCEEDED)
-    return body
+    try:
+        size = len(canonical_json(_raw_request_payload(request)).encode("utf-8"))
+    except WorkingMemoryError:
+        raise
+    if size > MAX_REQUEST_BYTES:
+        _fail(ErrorCode.LIMIT_EXCEEDED)
 
 
-def request_digest(request: FocusRequest) -> str:
+def normalize_request_body(request: FocusRequest | RefreshRequest) -> dict[str, Any]:
+    if not isinstance(request, (FocusRequest, RefreshRequest)):
+        _fail(ErrorCode.INVALID_INPUT)
+    _validate_raw_request_limits(request)
+    if isinstance(request, FocusRequest):
+        incoming = _normalize_incoming(request.incoming)
+        changes = _normalize_changes(request.priority_changes)
+        return {"incoming": incoming, "priority_changes": changes}
+    key_map = {key: key for key in request.keys}
+    normalized_keys = tuple(sorted(key_map, key=lambda key: key.as_tuple()))
+    resolution_map: dict[CandidateKey, ResolveResult] = {}
+    for resolution in request.resolutions:
+        old = resolution_map.get(resolution.key)
+        if old is not None and old != resolution:
+            _fail(ErrorCode.CONFLICTING_REFERENCE)
+        resolution_map[resolution.key] = resolution
+    normalized_resolutions = tuple(sorted(resolution_map.values(), key=lambda result: result.key.as_tuple()))
+    return {"keys": normalized_keys, "resolutions": normalized_resolutions}
+
+
+def request_digest(request: FocusRequest | RefreshRequest) -> str:
     body = normalize_request_body(request)
-    return canonical_digest(
-        ["wm-operation/v1.1", request.context, request.kind, request.base_revision, request.step, body]
-    )
+    payload = ["wm-operation/v1.1", request.context, request.kind, request.base_revision, request.step, body]
+    if len(canonical_json(payload).encode("utf-8")) > MAX_REQUEST_BYTES:
+        _fail(ErrorCode.LIMIT_EXCEEDED)
+    return canonical_digest(payload)
 
 
 def state_digest(state: FocusState) -> str:
@@ -568,6 +905,8 @@ def state_digest(state: FocusState) -> str:
 
 __all__ = [
     "Applicability",
+    "BudgetSpec",
+    "BudgetUnit",
     "CandidateKey",
     "ContextKey",
     "ErrorCode",
@@ -590,6 +929,11 @@ __all__ = [
     "Outcome",
     "POLICY_VERSION",
     "PriorityTier",
+    "Pack",
+    "RefreshRequest",
+    "ResolveResult",
+    "ResolveStatus",
+    "ResolutionStatus",
     "Scope",
     "TaskKey",
     "TransitionReceipt",

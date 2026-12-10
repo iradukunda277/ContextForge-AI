@@ -22,6 +22,7 @@ from .working_contracts import (
     PriorityTier,
     TransitionReceipt,
     TransitionResult,
+    RefreshRequest,
     WorkingMemoryError,
     _counter,
     _fail,
@@ -43,19 +44,26 @@ def _key_in_context(key: CandidateKey, context: ContextKey) -> None:
         _fail(ErrorCode.SCOPE_MISMATCH)
 
 
-def _validate_request_against_context(state: FocusState, request: FocusRequest) -> dict[str, Any]:
-    if not isinstance(state, FocusState) or not isinstance(request, FocusRequest):
+def _validate_request_against_context(state: FocusState, request: FocusRequest | RefreshRequest) -> dict[str, Any]:
+    if not isinstance(state, FocusState) or not isinstance(request, (FocusRequest, RefreshRequest)):
         _fail(ErrorCode.INVALID_INPUT)
     _same_context(state.context, request.context)
     body = normalize_request_body(request)
-    for item in request.incoming:
-        _same_context(item.context, request.context)
-        _key_in_context(item.key, request.context)
-        if item.last_focused_step > request.step:
-            _fail(ErrorCode.STALE_STEP)
-    for key, tier in request.priority_changes:
-        _key_in_context(key, request.context)
-        _require_enum(tier, PriorityTier)
+    if isinstance(request, FocusRequest):
+        for item in request.incoming:
+            _same_context(item.context, request.context)
+            _key_in_context(item.key, request.context)
+            if item.last_focused_step > request.step:
+                _fail(ErrorCode.STALE_STEP)
+        for key, tier in request.priority_changes:
+            _key_in_context(key, request.context)
+            _require_enum(tier, PriorityTier)
+    else:
+        for key in request.keys:
+            _key_in_context(key, request.context)
+        for resolution in request.resolutions:
+            _same_context(resolution.context, request.context)
+            _key_in_context(resolution.key, request.context)
     return body
 
 
@@ -130,8 +138,8 @@ def _apply_focus(state: FocusState, body: dict[str, Any], request: FocusRequest)
 
 def transition(
     state: FocusState,
-    request: FocusRequest,
-    apply: Callable[[FocusState, dict[str, Any], FocusRequest], tuple[tuple[FocusItem, ...], bool, tuple, Outcome]] | None = None,
+    request: FocusRequest | RefreshRequest,
+    apply: Callable[[FocusState, dict[str, Any], FocusRequest | RefreshRequest], tuple[tuple[FocusItem, ...], bool, tuple, Outcome]] | None = None,
 ) -> TransitionResult:
     """Apply one revision-scoped request, with immediate exact replay semantics."""
 
@@ -149,6 +157,8 @@ def transition(
     if state.revision == MAX_INT:
         _fail(ErrorCode.LIMIT_EXCEEDED)
 
+    if apply is None and not isinstance(request, FocusRequest):
+        _fail(ErrorCode.INVALID_INPUT)
     apply_fn = apply or _apply_focus
     items, blocked, reasons, outcome = apply_fn(state, body, request)
     _catalog_limits(items)
