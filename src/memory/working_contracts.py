@@ -451,10 +451,8 @@ class ResolveResult:
         if status is ResolveStatus.FOUND:
             if self.text is None or self.excerpt_sha256 is None:
                 _fail(ErrorCode.INVALID_INPUT)
-            text = _text(self.text)
+            _text(self.text)
             _digest(self.excerpt_sha256)
-            if hashlib.sha256(text.encode("utf-8")).hexdigest() != self.excerpt_sha256:
-                _fail(ErrorCode.INVALID_INPUT)
             _require_enum(self.integrity, Integrity)
             _require_enum(self.applicability, Applicability)
         elif any(value is not None for value in (self.text, self.excerpt_sha256, self.integrity, self.applicability)):
