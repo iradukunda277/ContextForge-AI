@@ -144,7 +144,54 @@ class RefreshAcceptance(unittest.TestCase):
                                  ((item.key, ErrorCode.SOURCE_CHANGED),))
                 self.assertEqual(result.state.items, state.items)
         self.error(ErrorCode.INVALID_INPUT,
-                   lambda: replace(self.found(item), excerpt_sha256="0" * 64))
+                   lambda: replace(self.found(item), excerpt_sha256="X" * 64))
+        self.error(ErrorCode.INVALID_INPUT,
+                   lambda: replace(item, excerpt_sha256="0" * 64))
+
+    def test_r07_invalid_found_digest_blocks_and_cannot_recover(self):
+        item = self.item("event", text="original", observed=2)
+        state = self.state(item, step=2)
+        spec = BudgetSpec(BudgetUnit.UTF8_BYTE, 100000, 0, 0, "bytes")
+        old_pack = pack(state, self.context, state.revision, spec)
+
+        # A canonical but incorrect digest is structurally valid resolver input.
+        bad = ResolveResult(self.context, item.key, ResolveStatus.FOUND, item.text,
+                            "0" * 64, item.integrity, item.applicability)
+        req = self.request(state, (item.key,), (bad,), step=3)
+        blocked = refresh(state, req)
+        self.assertEqual(blocked.receipt.outcome, Outcome.BLOCKED)
+        self.assertEqual(blocked.state.blocked_reasons,
+                         ((item.key, ErrorCode.SOURCE_INVALID),))
+        self.assertEqual(blocked.state.items, state.items)
+        self.assertEqual(blocked.state.items[0].last_focused_step, 2)
+        self.assertEqual(blocked.state.revision, state.revision + 1)
+        self.error(ErrorCode.STALE_PACK,
+                   lambda: validate_pack_current(old_pack, blocked.state, self.context, spec))
+        self.assertEqual(refresh(blocked.state, req), blocked)
+
+        recovery_request = self.request(blocked.state, (item.key,), (bad,),
+                                        step=4, kind=OperationKind.RECOVER)
+        recovery = refresh(blocked.state, recovery_request)
+        self.assertTrue(recovery.state.blocked)
+        self.assertEqual(recovery.state.blocked_reasons,
+                         ((item.key, ErrorCode.SOURCE_INVALID),))
+        self.assertEqual(recovery.state.items, state.items)
+        self.assertEqual(recovery.state.revision, state.revision + 2)
+        self.assertEqual(refresh(recovery.state, recovery_request), recovery)
+
+    def test_r07_found_resolution_keeps_structural_guards(self):
+        item = self.item("event")
+        found = self.found(item)
+        self.error(ErrorCode.INVALID_INPUT,
+                   lambda: replace(found, text="\ud800"))
+        self.error(ErrorCode.INVALID_INPUT,
+                   lambda: replace(found, excerpt_sha256="A" * 64))
+        self.error(ErrorCode.INVALID_INPUT,
+                   lambda: replace(found, excerpt_sha256="0" * 63))
+        self.error(ErrorCode.LIMIT_EXCEEDED,
+                   lambda: replace(found, text="x" * (16 * 1024 + 1)))
+        self.error(ErrorCode.INVALID_INPUT,
+                   lambda: replace(self.result(item, ResolveStatus.MISSING), text="payload"))
 
     def test_r07_changed_source_locator_or_occurrence_is_malformed(self):
         item = self.item("event")
