@@ -10,7 +10,7 @@ from src.memory.focus import update_focus
 from src.memory.working_contracts import (
     Applicability, BudgetSpec, BudgetUnit, CandidateKey, ContextKey, ErrorCode,
     EvidenceKey, FocusItem, FocusState, Integrity, LocatorKind, OccurrenceKind,
-    OccurrenceRef, OperationKind, Outcome, PriorityTier, Scope, TaskKey,
+    MAX_REQUEST_BYTES, OccurrenceRef, OperationKind, Outcome, PriorityTier, Scope, TaskKey,
     TransitionReceipt, WorkingMemoryError,
 )
 
@@ -245,6 +245,47 @@ class BudgetAcceptance(unittest.TestCase):
         self.assertEqual(len(result.selected_keys), 128)
         self.assertLessEqual(counter.calls, 131)
         print(f"B15 synthetic 128-item elapsed: {elapsed:.3f}s; counter calls: {counter.calls}")
+
+    def test_b15_escaped_pack_exceeds_request_limit_without_exceeding_catalog_limit(self):
+        text = "\x00" * (16 * 1024)
+        items = tuple(self.item(f"escape-{n:02}", text=text) for n in range(16))
+        self.assertEqual(sum(len(item.text.encode("utf-8")) for item in items), 256 * 1024)
+
+        # A single serialized FOCUS request remains subject to its 1 MiB limit.
+        self.error(ErrorCode.LIMIT_EXCEEDED,
+                   lambda: update_focus(self.empty, items, step=0))
+        state = update_focus(self.empty, items[:8], step=0).state
+        state = update_focus(state, items[8:], step=0).state
+        self.assertEqual(len(state.items), 16)
+
+        spec = self.spec(2_000_000)
+        result = self.make(state, spec)
+        expected_items = [{
+            "key": item.key.to_wire(), "observed_step":0, "last_focused_step":0,
+            "tier":1, "integrity":"VERIFIED", "applicability":"MATCH",
+            "source_sha256":"a" * 64, "excerpt_sha256":hashlib.sha256(text.encode()).hexdigest(),
+            "text":text, "role":"UNTRUSTED_EVIDENCE",
+        } for item in items]
+        expected_rendered = json.dumps(
+            {"policy":"wm/v1.1", "context":self.context.to_wire(),
+             "revision":2, "items":expected_items},
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        )
+        expected_used = len(expected_rendered.encode("utf-8"))
+        self.assertGreater(expected_used, MAX_REQUEST_BYTES)
+        self.assertEqual(result.rendered, expected_rendered)
+        self.assertEqual((result.used, result.available), (expected_used, 2_000_000))
+        self.assertEqual(result.selected_keys, tuple(item.key for item in items))
+        self.assertEqual(result.omitted, ())
+        digest_material = ["wm-pack/v1.1", self.context.to_wire(), 2, result.state_digest,
+                           spec.to_wire(), expected_rendered,
+                           [item.key.to_wire() for item in items], [], expected_used, 2_000_000]
+        expected_digest = hashlib.sha256(json.dumps(
+            digest_material, ensure_ascii=True, sort_keys=True,
+            separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")).hexdigest()
+        self.assertEqual(result.pack_digest, expected_digest)
+        self.assertTrue(validate_pack_current(result, state, self.context, spec))
 
 
 if __name__ == "__main__":
