@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Optional
 
+from src.evidence_archive import ArchiveError
+
 
 class ImportValidationError(ValueError):
     """Raised when an extraction cannot be safely admitted to Relate."""
@@ -108,43 +110,87 @@ def _safe_source_path(source_root: Path, source_file: str) -> Path:
     return candidate
 
 
-def observe_text_source(path: Path) -> tuple[str, int]:
-    """Hash source bytes and count physical lines from one binary observation.
+def _observe_text_stream(stream, *, source_name: str, sink=None) -> tuple[str, int]:
+    """Hash source bytes, count physical lines, and optionally archive bytes.
 
-    Returns the SHA-256 hex digest and the physical line count. Lines may use
-    LF or CRLF endings; a bare CR or invalid UTF-8 is rejected under the
-    initial text policy. Bytes are never normalized or re-encoded.
+    One read pass per physical line: SHA-256 update, line-ending and UTF-8
+    validation (a bare CR or invalid UTF-8 is rejected; bytes are never
+    normalized or re-encoded), line count, then the sink (when provided)
+    receives the exact raw line bytes for archival capture. Returns the
+    SHA-256 hex digest and the physical line count.
     """
 
     digest = hashlib.sha256()
     line_count = 0
 
+    for raw_line in stream:
+        digest.update(raw_line)
+
+        if raw_line.endswith(b"\r\n"):
+            body = raw_line[:-2]
+        elif raw_line.endswith(b"\n"):
+            body = raw_line[:-1]
+        else:
+            body = raw_line
+
+        if b"\r" in body:
+            raise ImportValidationError(
+                f"unsupported bare CR in text source: {source_name}"
+            )
+
+        body.decode("utf-8", errors="strict")
+        line_count += 1
+
+        if sink is not None:
+            sink.write(raw_line)
+
+    return digest.hexdigest(), line_count
+
+
+def observe_text_source(path: Path) -> tuple[str, int]:
+    """Hash source bytes and count physical lines from one binary observation.
+
+    Module-level single observation point for legacy (unarchived) imports;
+    archived imports call ``_observe_text_stream`` directly with a staging
+    sink so the source is read exactly once per import.
+    """
+
     try:
         with path.open("rb") as stream:
-            for raw_line in stream:
-                digest.update(raw_line)
-
-                if raw_line.endswith(b"\r\n"):
-                    body = raw_line[:-2]
-                elif raw_line.endswith(b"\n"):
-                    body = raw_line[:-1]
-                else:
-                    body = raw_line
-
-                if b"\r" in body:
-                    raise ImportValidationError(
-                        f"unsupported bare CR in text source: {path.name}"
-                    )
-
-                body.decode("utf-8", errors="strict")
-                line_count += 1
-
+            return _observe_text_stream(stream, source_name=path.name)
     except (OSError, UnicodeDecodeError) as exc:
         raise ImportValidationError(
             f"source read or encoding failure: {path.name}"
         ) from exc
 
-    return digest.hexdigest(), line_count
+
+class _StagingSink:
+    """Per-import capture map for archived imports (resolved path -> capture).
+
+    ``create_capture`` starts one unique staging file on the archive; the
+    shared observation loop feeds exact raw bytes into each capture, which
+    ``EvidenceArchive.publish`` later hard-links into the object store.
+    """
+
+    def __init__(self, archive: Any, project_id: str) -> None:
+        self._archive = archive
+        self.project_id = project_id
+        self.captures: dict[Path, Any] = {}
+
+    def create_capture(self) -> Any:
+        return self._archive.begin_capture(project_id=self.project_id)
+
+
+def _discard_quietly(capture: Any) -> None:
+    """Clean owned staging; preserve primary failure and attach cleanup evidence."""
+    import sys
+    primary = sys.exception()
+    try:
+        capture.discard()
+    except Exception as cleanup_error:
+        if primary is None:
+            raise
+        primary.add_note(f"staging cleanup failed: {cleanup_error}")
 
 
 def _locator_bounds(source_location: str, source_file: str) -> tuple[int, int]:
@@ -181,6 +227,7 @@ def _source_revision(
     source_root: Path,
     expected_hashes: Mapping[str, str],
     observations: dict[Path, tuple[str, int]],
+    staging_sink: Optional[dict] = None,
 ) -> SourceRevision:
     source_file = _text(record.get("source_file"), "source_file")
     source_location = _text(record.get("source_location"), "source_location")
@@ -193,7 +240,26 @@ def _source_revision(
     source_path = _safe_source_path(source_root, source_file)
     observation = observations.get(source_path)
     if observation is None:
-        observation = observe_text_source(source_path)
+        if staging_sink is not None:
+            capture = staging_sink.captures.get(source_path)
+            if capture is None:
+                capture = staging_sink.create_capture()
+                staging_sink.captures[source_path] = capture
+                try:
+                    with source_path.open("rb") as stream:
+                        observation = _observe_text_stream(
+                            stream, source_name=source_file, sink=capture
+                        )
+                except (OSError, UnicodeDecodeError) as exc:
+                    _discard_quietly(capture)
+                    raise ImportValidationError(
+                        f"source read or encoding failure: {source_file}"
+                    ) from exc
+                except BaseException:
+                    _discard_quietly(capture)
+                    raise
+        else:
+            observation = observe_text_source(source_path)
         observations[source_path] = observation
     actual_hash, line_count = observation
 
@@ -236,6 +302,28 @@ def prepare_import(
 ) -> PreparedImport:
     """Validate and enrich a Graphify export without changing a database."""
 
+    return _prepare_import(
+        payload,
+        project_id=project_id,
+        snapshot_id=snapshot_id,
+        source_root=source_root,
+        expected_hashes=expected_hashes,
+    )
+
+
+def _prepare_import(
+    payload: Mapping[str, Any],
+    *,
+    project_id: str,
+    snapshot_id: str,
+    source_root: Path,
+    expected_hashes: Optional[Mapping[str, str]] = None,
+    staging_sink: Optional[_StagingSink] = None,
+) -> PreparedImport:
+    """Shared preparation body. ``staging_sink`` injects archival capture
+    into the single observation loop (archived imports only); ``None``
+    keeps the validation-only behavior. Never touches a database."""
+
     project_id = _text(project_id, "project_id")
     snapshot_id = _text(snapshot_id, "snapshot_id")
     if not isinstance(payload, Mapping):
@@ -268,6 +356,7 @@ def prepare_import(
                     source_root=source_root,
                     expected_hashes=hashes,
                     observations=observations,
+                    staging_sink=staging_sink,
                 ),
             )
         )
@@ -289,6 +378,7 @@ def prepare_import(
             source_root=source_root,
             expected_hashes=hashes,
             observations=observations,
+            staging_sink=staging_sink,
         )
         supplied_id = raw.get("id")
         relationship_id = (
@@ -366,6 +456,164 @@ def load_export(path: Path) -> Mapping[str, Any]:
     return value
 
 
+# --- Immutable evidence archive integration (CF-004R-ARCH §9) --------------
+
+_ARCHIVE_REVISIONS_QUERY = """
+MATCH (s:CFSourceRevision {project_id: $project_id})
+RETURN s.revision_id AS revision_id,
+       s.archive_ref AS archive_ref, s.archive_size AS archive_size
+"""
+
+
+def _collect_captures(
+    sources: Mapping[str, SourceRevision],
+    staging_sink: _StagingSink,
+    source_root: Path,
+) -> dict[str, tuple[str, str, Any]]:
+    """Ordered ``{revision_id: (source_file, sha256, capture)}`` for the
+    import's distinct source revisions."""
+
+    ordered: dict[str, tuple[str, str, Any]] = {}
+    for revision_id in sorted(sources):
+        source = sources[revision_id]
+        path = _safe_source_path(source_root, source.source_file)
+        capture = staging_sink.captures.get(path)
+        if capture is None:
+            raise ArchiveError(
+                f"internal: missing archive capture for {source.source_file!r}",
+                "STAGING_FAILURE",
+            )
+        ordered[revision_id] = (source.source_file, source.sha256, capture)
+    return ordered
+
+
+def _preflight_archive(db: Any, prepared: PreparedImport) -> dict:
+    """§9B preflight: require a clean caller-owned connection and read the
+    project's existing scoped archive metadata. Strictly read-only: no
+    mutations and no commit of any caller state."""
+
+    try:
+        if not db.autocommit:
+            raise ArchiveError(
+                "archive import requires a clean connection with autocommit "
+                "enabled",
+                "PREFLIGHT_FAILURE",
+            )
+        if db._transaction_open():
+            raise ArchiveError(
+                "archive import requires a connection without an open caller "
+                "transaction",
+                "PREFLIGHT_FAILURE",
+            )
+        rows = db.execute(
+            _ARCHIVE_REVISIONS_QUERY, {"project_id": prepared.project_id}
+        ).fetchall()
+    except ArchiveError:
+        raise
+    except Exception as exc:
+        raise ArchiveError(
+            f"archive preflight failed: {exc}", "PREFLIGHT_FAILURE"
+        ) from exc
+
+    existing: dict[str, tuple[Any, Any]] = {}
+    for row in rows:
+        revision_id = row["revision_id"]
+        ref = row["archive_ref"]
+        size = row["archive_size"]
+        if ref is None and size is None:
+            continue
+        if (ref is None) != (size is None) or type(size) is not int or size < 0:
+            raise ArchiveError(
+                f"revision {revision_id!r} carries inconsistent archive "
+                f"metadata (archive_ref={ref!r}, archive_size={size!r})",
+                "PREFLIGHT_FAILURE",
+            )
+        existing[revision_id] = (ref, size)
+    return existing
+
+
+def _check_metadata_conflicts(
+    existing: Mapping[str, tuple[Any, Any]],
+    expected: Mapping[str, tuple[str, int]],
+) -> None:
+    """Reject an import whose scoped revisions already carry archive metadata
+    differing from what it would write. Legacy unarchived revisions (no
+    metadata) are never cleared; a byte-identical reimport backfills."""
+
+    for revision_id, (ref, size) in expected.items():
+        if revision_id not in existing:
+            continue
+        current_ref, current_size = existing[revision_id]
+        if current_ref == ref and current_size == size:
+            continue
+        raise ArchiveError(
+            f"revision {revision_id!r} already references a different "
+            f"archived object (existing archive_ref={current_ref!r}, "
+            f"archive_size={current_size!r})",
+            "PREFLIGHT_FAILURE",
+        )
+
+
+def _run_archived_import(
+    db: Any,
+    prepared: PreparedImport,
+    archive: Any,
+    staging_sink: _StagingSink,
+    source_root: Path,
+    *,
+    fail_after: Optional[int],
+) -> ImportResult:
+    """ARCH v1 pipeline §9 A–D: capture is already complete and validated;
+    preflight, publish every distinct object, then commit the graph with
+    archive metadata on the scoped source revisions."""
+
+    project_id = prepared.project_id
+
+    sources: dict[str, SourceRevision] = {}
+    for node in prepared.nodes:
+        sources[node.source.revision_id] = node.source
+    for link in prepared.links:
+        sources[link.source.revision_id] = link.source
+
+    captures = _collect_captures(sources, staging_sink, source_root)
+
+    expected: dict[str, tuple[str, int]] = {}
+    for revision_id, (_source_file, sha256, capture) in captures.items():
+        capture.verify(sha256)
+        expected[revision_id] = (
+            archive.reference_for(project_id, sha256),
+            capture.size,
+        )
+
+    existing = _preflight_archive(db, prepared)
+    _check_metadata_conflicts(existing, expected)
+
+    published: dict[str, tuple[str, int]] = {}
+    for revision_id in sorted(captures):
+        _source_file, sha256, capture = captures[revision_id]
+        if sha256 not in published:
+            obj = archive.publish(capture, project_id=project_id)
+            if obj.digest != sha256:
+                raise ArchiveError("published digest differs from observation", "HASH_MISMATCH")
+            published[sha256] = (obj.reference, obj.size)
+    for capture in staging_sink.captures.values():
+        capture.discard()
+    return _commit_prepared(db, prepared, fail_after=fail_after, published=published)
+
+
+def _validate_archive_roots(archive, source_root):
+    root = archive.root.resolve()
+    source = Path(source_root).resolve()
+    if root == source or root in source.parents or source in root.parents:
+        raise ArchiveError("source and archive roots overlap", "INVALID_REFERENCE")
+    if not root.is_dir():
+        raise ArchiveError("archive root must already exist", "INVALID_REFERENCE")
+    for directory in (root, *root.parents):
+        marker = directory / ".git"
+        if marker.is_file() or ((marker / "HEAD").is_file() and (marker / "objects").is_dir()):
+            raise ArchiveError("archive root is inside a Git checkout", "INVALID_REFERENCE")
+
+
 def import_graph(
     db: Any,
     payload: Mapping[str, Any] | Path,
@@ -375,23 +623,60 @@ def import_graph(
     source_root: Path,
     expected_hashes: Optional[Mapping[str, str]] = None,
     fail_after: Optional[int] = None,
+    archive: Optional[Any] = None,
 ) -> ImportResult:
-    """Validate then atomically import one complete Graphify snapshot."""
+    """Validate then atomically import one complete Graphify snapshot.
+
+    With ``archive`` (an :class:`EvidenceArchive`), the exact original bytes
+    of every observed source are captured into the immutable
+    content-addressable archive and published before any graph mutation;
+    legacy imports without ``archive`` remain fully compatible.
+    """
 
     if isinstance(payload, Path):
         payload = load_export(payload)
-    prepared = prepare_import(
-        payload,
-        project_id=project_id,
-        snapshot_id=snapshot_id,
-        source_root=source_root,
-        expected_hashes=expected_hashes,
+
+    if archive is not None:
+        _validate_archive_roots(archive, source_root)
+
+    staging_sink: Optional[_StagingSink] = (
+        _StagingSink(archive, _text(project_id, "project_id")) if archive is not None else None
     )
+    try:
+        prepared = _prepare_import(
+            payload,
+            project_id=project_id,
+            snapshot_id=snapshot_id,
+            source_root=source_root,
+            expected_hashes=expected_hashes,
+            staging_sink=staging_sink,
+        )
 
-    if fail_after is not None and (not isinstance(fail_after, int) or fail_after < 1):
-        raise ValueError("fail_after must be a positive integer or None")
+        if fail_after is not None and (
+            not isinstance(fail_after, int) or fail_after < 1
+        ):
+            raise ValueError("fail_after must be a positive integer or None")
 
+        if staging_sink is not None:
+            result = _run_archived_import(
+                db, prepared, archive, staging_sink, source_root,
+                fail_after=fail_after,
+            )
+            return result
+    except BaseException:
+        # §9A: clean up only the staging files owned by this import.
+        if staging_sink is not None:
+            for capture in staging_sink.captures.values():
+                _discard_quietly(capture)
+        raise
+
+    return _commit_prepared(db, prepared, fail_after=fail_after)
+
+
+def _commit_prepared(db, prepared, *, fail_after, published=None):
+    """One graph transaction for both legacy and archive-backed imports."""
     previous_autocommit = db.autocommit
+    restore_autocommit = True
     db.autocommit = False
     writes = 0
 
@@ -443,12 +728,19 @@ def import_graph(
             sources[link.source.revision_id] = link.source
 
         for source in sources.values():
+            metadata_query = ""
+            metadata_params = {}
+            if published is not None:
+                ref, size = published[source.sha256]
+                metadata_query = ", s.archive_ref = $archive_ref, s.archive_size = $archive_size"
+                metadata_params = {"archive_ref": ref, "archive_size": size}
             execute(
                 "MERGE (s:CFSourceRevision {key: $source_key}) "
                 "SET s.project_id = $project_id, s.source_file = $source_file, "
-                "s.sha256 = $sha256, s.revision_id = $revision_id",
+                "s.sha256 = $sha256, s.revision_id = $revision_id" + metadata_query,
                 {
                     **params,
+                    **metadata_params,
                     "source_key": _key(
                         "source", prepared.project_id, source.revision_id
                     ),
@@ -513,11 +805,23 @@ def import_graph(
             )
 
         db.commit()
-    except Exception:
-        db.rollback()
+    except BaseException as exc:
+        try:
+            db.rollback()
+        except BaseException as rollback_error:
+            restore_autocommit = False
+            exc.add_note(f"rollback failed: {rollback_error}; connection must be discarded or explicitly recovered")
+            if published is not None:
+                raise ArchiveError(f"graph failure: {exc}; rollback failed: {rollback_error}; reconciliation required",
+                                   "GRAPH_COMMIT_FAILURE") from exc
+            raise exc
+        if published is not None:
+            raise ArchiveError(f"graph commit failed; reconciliation required: {exc}",
+                               "GRAPH_COMMIT_FAILURE") from exc
         raise
     finally:
-        db.autocommit = previous_autocommit
+        if restore_autocommit:
+            db.autocommit = previous_autocommit
 
     return ImportResult(
         project_id=prepared.project_id,
