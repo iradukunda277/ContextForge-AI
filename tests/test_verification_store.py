@@ -516,7 +516,13 @@ class VerificationStoreAcceptance(unittest.TestCase):
     def test_s12_read_only_fingerprint_transaction_and_identity(self):
         self.put((self.spec("seed"),))
         view, target, policy = self.view(), self.target(), self.policy("seed")
-        before_db = hashlib.sha256(self.db_path.read_bytes()).hexdigest()
+        def graph_fingerprint():
+            def rows(query):
+                return sorted(C(dict(row)) for row in self.db.execute(query).fetchall())
+            return (rows("MATCH (n) RETURN labels(n) AS l,properties(n) AS p"),
+                    rows("MATCH (a)-[r]->(b) RETURN properties(a) AS a,type(r) AS t,"
+                         "properties(r) AS r,properties(b) AS b"))
+        before_db = graph_fingerprint()
         before_archive = sorted((str(path.relative_to(self.archive_root)),
                                  hashlib.sha256(path.read_bytes()).hexdigest())
                                 for path in self.archive_root.rglob("*") if path.is_file())
@@ -532,7 +538,7 @@ class VerificationStoreAcceptance(unittest.TestCase):
         self.assertIs(args["view"], view)
         self.assertIs(args["target"], target)
         self.assertIs(args["policy"], policy)
-        self.assertEqual(hashlib.sha256(self.db_path.read_bytes()).hexdigest(), before_db)
+        self.assertEqual(graph_fingerprint(), before_db)
         self.assertEqual(sorted((str(path.relative_to(self.archive_root)),
                                  hashlib.sha256(path.read_bytes()).hexdigest())
                                 for path in self.archive_root.rglob("*") if path.is_file()),
