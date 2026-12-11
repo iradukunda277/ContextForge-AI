@@ -373,9 +373,17 @@ class CheckpointCodecTest(unittest.TestCase):
                 self.assertIs(value,original)
                 self.assertEqual(encode(value),raw)
                 self.assertEqual(decode(raw),value)
-        self.assertNotIn("src.memory.verification_store",sys.modules)
         raw = encode_agenda(self.agenda())
-        code = "import sys; from src.memory.checkpoint_contracts import decode_agenda,encode_agenda; print(encode_agenda(decode_agenda(sys.argv[1])))"
+        # Discovery may have imported verification_store for unrelated tests.
+        # Check this codec's import isolation in its own fresh interpreter.
+        code = (
+            "import sys\n"
+            "from src.memory.checkpoint_contracts import decode_agenda,encode_agenda\n"
+            "encoded = encode_agenda(decode_agenda(sys.argv[1]))\n"
+            "if 'src.memory.verification_store' in sys.modules:\n"
+            "    raise AssertionError('checkpoint codec imported verification_store')\n"
+            "print(encoded)\n"
+        )
         result = subprocess.run([sys.executable,"-c",code,raw],capture_output=True,text=True,timeout=30)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual(result.stdout.strip(),raw)
