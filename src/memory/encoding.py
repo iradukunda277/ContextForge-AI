@@ -264,6 +264,10 @@ def _validate_candidate(candidate: object) -> CandidateKey:
     evidence = candidate.evidence
     if not isinstance(occurrence, OccurrenceRef) or not isinstance(evidence, EvidenceKey):
         _invalid()
+    _text(occurrence.project_id)
+    _text(occurrence.occurrence_id)
+    _text(evidence.project_id)
+    _text(evidence.revision_id)
     if not isinstance(occurrence.kind, OccurrenceKind):
         _invalid()
     if occurrence.kind not in (OccurrenceKind.SNAP_NODE, OccurrenceKind.SNAP_LINK, OccurrenceKind.SOURCE_REF):
@@ -427,6 +431,7 @@ def _prepared_integrity(existing: PreparedEpisode) -> PreparedEpisode:
     if not isinstance(existing, PreparedEpisode):
         raise EventError(EventErrorCode.EXISTING_INTEGRITY)
     try:
+        PreparedEpisode.__post_init__(existing)
         recomputed = prepare_event(existing.input)
     except (EventError, AttributeError, TypeError, UnicodeError, OverflowError) as exc:
         raise EventError(EventErrorCode.EXISTING_INTEGRITY) from exc

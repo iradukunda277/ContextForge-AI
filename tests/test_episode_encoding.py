@@ -231,6 +231,43 @@ class EpisodeEncodingIdentityTests(unittest.TestCase):
             encode(request(kind="USER_MESSAGE"), existing)
         self.assertEqual(caught.exception.code.value, "INVALID_INPUT")
 
+    def test_e08_nested_identity_ids_reject_nul_and_u001f(self):
+        for control in ("\x00", "\x1f"):
+            with self.subTest(control=ord(control), field="occurrence_id"):
+                candidate = source().candidate
+                changed = CandidateKey(
+                    replace(candidate.occurrence, occurrence_id=f"node{control}a"),
+                    candidate.evidence,
+                )
+                with self.assertRaises(EventError) as caught:
+                    EventSource("snapshot-a", changed)
+                self.assertEqual(caught.exception.code.value, "INVALID_INPUT")
+            with self.subTest(control=ord(control), field="revision_id"):
+                candidate = source().candidate
+                changed = CandidateKey(
+                    candidate.occurrence,
+                    replace(candidate.evidence, revision_id=f"rev{control}a"),
+                )
+                with self.assertRaises(EventError) as caught:
+                    EventSource("snapshot-a", changed)
+                self.assertEqual(caught.exception.code.value, "INVALID_INPUT")
+            with self.subTest(control=ord(control), field="project_id"):
+                candidate = source().candidate
+                project_id = f"project{control}a"
+                changed = CandidateKey(
+                    replace(candidate.occurrence, project_id=project_id),
+                    replace(candidate.evidence, project_id=project_id),
+                )
+                with self.assertRaises(EventError) as caught:
+                    EventSource("snapshot-a", changed)
+                self.assertEqual(caught.exception.code.value, "INVALID_INPUT")
+        candidate = source().candidate
+        permitted = CandidateKey(
+            replace(candidate.occurrence, occurrence_id="node\x01a"),
+            replace(candidate.evidence, revision_id="rev\x01a"),
+        )
+        self.assertEqual(EventSource("snapshot-a", permitted).candidate, permitted)
+
     def test_e09_timestamp_precision_unknown_and_chronology(self):
         first = prepare_event(request(occurred_at=None))
         precise = prepare_event(request(occurred_at="2026-01-02T03:04:05.123457Z"))
@@ -375,6 +412,18 @@ class EpisodeEncodingIdentityTests(unittest.TestCase):
         with self.assertRaises(EventError) as caught:
             encode(request(), invalid_status)
         self.assertEqual(caught.exception.code.value, "EXISTING_INTEGRITY")
+
+    def test_e14_equal_but_wrong_typed_existing_fields_fail_integrity(self):
+        valid = prepare_event(request())
+        for field, value in (("source_status", "UNASSESSED"),
+                             ("features_truncated", 0)):
+            with self.subTest(field=field):
+                forged = prepare_event(request())
+                object.__setattr__(forged, field, value)
+                self.assertEqual(forged, valid)  # str Enum and bool/int equality can mask types.
+                with self.assertRaises(EventError) as caught:
+                    encode(request(), forged)
+                self.assertEqual(caught.exception.code.value, "EXISTING_INTEGRITY")
 
     def test_e15_pure_frozen_and_repeatable_across_fresh_processes(self):
         with patch("builtins.open", side_effect=AssertionError("filesystem access")), \
