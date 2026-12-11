@@ -157,7 +157,9 @@ def _observation_id(kind: OccurrenceKind, occurrence_id: str) -> str:
     return hashlib.sha256(wire).hexdigest()
 
 
-def _adjacency(records: tuple[RecallEpisode, ...]) -> dict[NodeRef, tuple[_Neighbor, ...]]:
+def _adjacency(records: tuple[RecallEpisode, ...]) -> tuple[
+    dict[NodeRef, tuple[_Neighbor, ...]], dict[NodeRef, frozenset[NodeRef]]
+]:
     edges: dict[NodeRef, set[_Neighbor]] = {}
 
     def connect(left: NodeRef, right: NodeRef, kind: EdgeKind,
@@ -179,12 +181,17 @@ def _adjacency(records: tuple[RecallEpisode, ...]) -> dict[NodeRef, tuple[_Neigh
                                       _observation_id(occurrence.kind, occurrence.occurrence_id))
                 connect(node, observation, EdgeKind.EPISODE_OBSERVATION, source)
                 connect(observation, source_node, EdgeKind.OBSERVATION_SOURCE, source)
-    return {
+    adjacent = {
         node: tuple(sorted(neighbors, key=lambda edge: (
             edge.kind.value, edge.node.kind.value, edge.node.id,
             _source_key(edge.witness), not edge.forward)))
         for node, neighbors in edges.items()
     }
+    # Built once with the projection; the traversal can test whether any
+    # unvisited neighbor remains without examining uncapped adjacency entries.
+    neighbor_nodes = {node: frozenset(edge.node for edge in neighbors)
+                      for node, neighbors in edges.items()}
+    return adjacent, neighbor_nodes
 
 
 def _incompatible_same_content(recalled: tuple[RecalledEpisode, ...]) -> bool:
@@ -210,9 +217,10 @@ def recall(request: RecallRequest, episodes: tuple[RecallEpisode, ...]) -> Recal
         records = tuple(item for item in records
                         if item.episode.event_key != request.new_event.event_key)
     by_key = {item.episode.event_key: item for item in records}
-    adjacent = _adjacency(records)
+    adjacent, neighbor_nodes = _adjacency(records)
     limits = request.limits
     paths: dict[NodeRef, RecallPath] = {}
+    visited_nodes: set[NodeRef] = set()
     origin: dict[NodeRef, int] = {}
     queue: deque[tuple[NodeRef, int]] = deque()
     exhausted = False
@@ -223,6 +231,7 @@ def recall(request: RecallRequest, episodes: tuple[RecallEpisode, ...]) -> Recal
             exhausted = True
             break
         paths[node] = RecallPath((node,), ())
+        visited_nodes.add(node)
         origin[node] = index
         queue.append((node, 0))
         active_seeds.append(candidate)
@@ -232,11 +241,14 @@ def recall(request: RecallRequest, episodes: tuple[RecallEpisode, ...]) -> Recal
     while queue and not exhausted:
         node, depth = queue.popleft()
         neighbors = adjacent.get(node, ())
-        for position, edge in enumerate(neighbors):
+        position = 0
+        while position < len(neighbors):
             if scanned == limits.max_edges_scanned:
-                if any(rest.node not in paths for rest in neighbors[position:]):
+                if len(neighbor_nodes[node]) > len(neighbor_nodes[node] & visited_nodes):
                     exhausted = True
                 break
+            edge = neighbors[position]
+            position += 1
             scanned += 1
             if edge.node in paths:
                 continue
@@ -247,6 +259,7 @@ def recall(request: RecallRequest, episodes: tuple[RecallEpisode, ...]) -> Recal
             step = PathStep(edge.kind, node, edge.node, edge.witness, edge.forward)
             paths[edge.node] = RecallPath(previous.nodes + (edge.node,),
                                           previous.steps + (step,))
+            visited_nodes.add(edge.node)
             origin[edge.node] = origin[node]
             queue.append((edge.node, depth + 1))
 

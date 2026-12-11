@@ -10,6 +10,7 @@ import unittest
 from dataclasses import replace
 
 from src.memory.encoding import EventContext, EpisodeInput, EventKind, OriginKind, prepare_event
+from src.memory.recall import recall
 from src.memory.recognition import (
     ContextRelation, RecallEpisode, RecallLimits, RecallRequest, RecallView,
     RTARError, RTARErrorCode, RecognitionMarker, compare_context, features, recognize,
@@ -188,6 +189,17 @@ print(json.dumps([(c.episode.episode.event_key,c.lexical_numerator,c.lexical_den
             )
             results.append(completed.stdout)
         self.assertEqual(results[0], results[1])
+
+    def test_r14_runtime_validation_preserves_request_and_nested_identities(self):
+        old = record("old", "target", 1)
+        for operation in (recognize, recall):
+            with self.subTest(operation=operation.__name__):
+                request = query("target")
+                context, view, limits = request.query_context, request.view, request.limits
+                operation(request, (old,))
+                self.assertIs(request.query_context, context)
+                self.assertIs(request.view, view)
+                self.assertIs(request.limits, limits)
 
 
 if __name__ == "__main__":

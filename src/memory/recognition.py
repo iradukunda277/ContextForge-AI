@@ -169,20 +169,31 @@ class RecallRequest:
     limits: RecallLimits
 
     def __post_init__(self) -> None:
-        if not isinstance(self.view, RecallView) or not isinstance(self.limits, RecallLimits):
+        object.__setattr__(self, "query_context", _validated_request_context(self))
+
+
+def _validated_request_context(request: RecallRequest) -> EventContext:
+    if not isinstance(request.view, RecallView) or not isinstance(request.limits, RecallLimits):
+        _fail(RTARErrorCode.INVALID_INPUT)
+    RecallView.__post_init__(request.view)
+    RecallLimits.__post_init__(request.limits)
+    _text(request.cue)
+    _text(request.goal)
+    normalized = _context(request.query_context)
+    if request.new_event is not None:
+        _valid_prepared(request.new_event, RTARErrorCode.INVALID_INPUT)
+        if request.new_event.input.scope != request.view.scope:
+            _fail(RTARErrorCode.SCOPE_MISMATCH)
+        if request.new_event.input.context != normalized:
             _fail(RTARErrorCode.INVALID_INPUT)
-        RecallView.__post_init__(self.view)
-        RecallLimits.__post_init__(self.limits)
-        _text(self.cue)
-        _text(self.goal)
-        normalized = _context(self.query_context)
-        if self.new_event is not None:
-            _valid_prepared(self.new_event, RTARErrorCode.INVALID_INPUT)
-            if self.new_event.input.scope != self.view.scope:
-                _fail(RTARErrorCode.SCOPE_MISMATCH)
-            if self.new_event.input.context != normalized:
-                _fail(RTARErrorCode.INVALID_INPUT)
-        object.__setattr__(self, "query_context", normalized)
+    return normalized
+
+
+def _validate_request(request: RecallRequest) -> None:
+    if not isinstance(request, RecallRequest):
+        _fail(RTARErrorCode.INVALID_INPUT)
+    if request.query_context != _validated_request_context(request):
+        _fail(RTARErrorCode.INVALID_INPUT)
 
 
 class ContextRelation(str, Enum):
@@ -255,9 +266,9 @@ class RecognitionResult:
 
 
 def eligible_records(request: RecallRequest, episodes: tuple[RecallEpisode, ...]) -> tuple[RecallEpisode, ...]:
-    if not isinstance(request, RecallRequest) or not isinstance(episodes, tuple):
+    if not isinstance(episodes, tuple):
         _fail(RTARErrorCode.INVALID_INPUT)
-    RecallRequest.__post_init__(request)
+    _validate_request(request)
     if len(episodes) > 256:
         _fail(RTARErrorCode.LIMIT_EXCEEDED)
     included: list[RecallEpisode] = []

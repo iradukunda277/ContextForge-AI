@@ -1,9 +1,11 @@
 """Independent graph-path and budget oracles for pure RTAR recall."""
 
 import hashlib
+import importlib
 import itertools
 import json
 import unittest
+from unittest.mock import patch
 
 from src.memory.encoding import EventContext, EpisodeInput, EventKind, EventSource, OriginKind, prepare_event
 from src.memory.recall import EdgeKind, GapCode, NodeKind, NodeRef, RecallStatus, recall
@@ -160,6 +162,49 @@ class AssociativeRecallAcceptance(unittest.TestCase):
         self.assertEqual(len(seed_limit.seeds), 1)
         self.assertEqual(seed_limit.trace.visited_count, 1)
         self.assertEqual(seed_limit.status, RecallStatus.BUDGET_EXHAUSTED)
+
+    def test_r10_scan_limit_bounds_actual_neighbor_examinations(self):
+        recall_module = importlib.import_module("src.memory.recall")
+        build_graph = recall_module._adjacency
+        examinations = [0]
+
+        class CountedNeighbors(tuple):
+            def __iter__(self):
+                for edge in super().__iter__():
+                    examinations[0] += 1
+                    yield edge
+
+            def __getitem__(self, index):
+                edge = super().__getitem__(index)
+                if isinstance(index, slice):
+                    return CountedNeighbors(edge)
+                examinations[0] += 1
+                return edge
+
+        def counted_graph(records):
+            graph = build_graph(records)
+            adjacency, bookkeeping = graph if isinstance(graph, tuple) else (graph, None)
+            watched = {node: CountedNeighbors(edges) for node, edges in adjacency.items()}
+            return (watched, bookkeeping) if bookkeeping is not None else watched
+
+        many_refs = tuple(source(kind=OccurrenceKind.SOURCE_REF, revision=f"rev-{i:03d}")
+                          for i in range(32))
+        crowded = record("crowded", "unique cue", 1, sources=many_refs)
+        with patch.object(recall_module, "_adjacency", side_effect=counted_graph):
+            truncated = recall(query("unique cue", limits=RecallLimits(
+                seeds=1, max_edges_scanned=1)), (crowded,))
+        self.assertEqual(truncated.trace.scanned_edges, 1)
+        self.assertEqual(examinations[0], 1)
+        self.assertEqual(truncated.status, RecallStatus.BUDGET_EXHAUSTED)
+
+        examinations[0] = 0
+        single = record("single", "unique cue", 1, sources=many_refs[:1])
+        with patch.object(recall_module, "_adjacency", side_effect=counted_graph):
+            complete = recall(query("unique cue", limits=RecallLimits(
+                seeds=1, max_edges_scanned=1)), (single,))
+        self.assertEqual(complete.trace.scanned_edges, 1)
+        self.assertEqual(examinations[0], 1)
+        self.assertEqual(complete.status, RecallStatus.OK)
 
     def test_r11_evidence_cap_preserves_prefix_and_exact_completion(self):
         refs = tuple(source(kind=OccurrenceKind.SOURCE_REF, revision=f"rev-{i:02d}")
