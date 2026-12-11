@@ -532,3 +532,87 @@ with relate.connect(sys.argv[1],read_only=True) as db:
             with self.assertRaises(RTARStoreError) as caught:
                 self.run_recall(view,new_event=prepared)
             self.assertEqual(caught.exception.code,RTARStoreErrorCode.PROJECTION_INTEGRITY)
+
+    def inherited_retry_fixture(self):
+        seed = self.request(refs=(self.ref(kind=OccurrenceKind.SNAP_NODE),))
+        self.append(seed)
+        self.put("s2", incremental=True)
+        inherited = self.ref(kind=OccurrenceKind.SNAP_NODE, sid="s2")
+        retry = self.request("retry-inherited", "relay route", (inherited,))
+        target = self.request("target", "replace gasket", (self.ref(),))
+        self.append(retry, "s2")
+        self.append(target, "s2")
+        return seed, retry, target, inherited
+
+    def forge_observation_source_witness(self, clean, witness):
+        from src.memory.recall import NodeRef, PathStep, RecallPath
+        target_index = next(i for i, item in enumerate(clean.recalled)
+                            if item.episode.episode.input.event_id == "target")
+        target = clean.recalled[target_index]
+        seed = clean.recalled[0]
+        seed_witness = seed.episode.episode.input.source_refs[0]
+        target_witness = target.episode.episode.input.source_refs[0]
+        occurrence = witness.candidate.occurrence
+        nodes = (seed.path.nodes[0],
+                 NodeRef(NodeKind.OBSERVATION, H(["rtar-observation/v1", occurrence.kind.value, occurrence.occurrence_id])),
+                 NodeRef(NodeKind.SOURCE, witness.candidate.evidence.revision_id), target.path.nodes[-1])
+        path = RecallPath(nodes, (
+            PathStep(EdgeKind.EPISODE_OBSERVATION, nodes[0], nodes[1], seed_witness, True),
+            PathStep(EdgeKind.OBSERVATION_SOURCE, nodes[1], nodes[2], witness, True),
+            PathStep(EdgeKind.EPISODE_SOURCE, nodes[2], nodes[3], target_witness, False)))
+        items = list(clean.recalled)
+        items[target_index] = replace(target, path=path)
+        paths = tuple(item.path for item in items)
+        return replace(clean, recalled=tuple(items), paths=paths,
+                       trace=replace(clean.trace, path_ids=tuple(tuple(n.id for n in p.nodes) for p in paths)))
+
+    def test_i05_i08_exclusive_inherited_retry_witness_is_rejected(self):
+        seed, retry, target, inherited = self.inherited_retry_fixture()
+        view, prepared = self.view("s2"), prepare_event(retry)
+        clean = self.run_recall(view, new_event=prepared)
+        self.assertEqual([r.episode.episode.input.event_id for r in clean.result.recalled], ["seed", "target"])
+        # All three admitted records, including the excluded retry, remain in
+        # the independently specified diagnostic digest.
+        expected_digest = self.expected_projection(view,
+            [(1, seed, "s1", 1), (2, retry, "s2", 2), (3, target, "s2", 2)], snapshot_sequence=2)
+        self.assertEqual(clean.projection_digest, expected_digest)
+        self.assertEqual(self.run_recall(view).projection_digest, expected_digest)
+        forged = self.forge_observation_source_witness(clean.result, inherited)
+        self.assertNotIn(prepared.event_key, [n.id for p in forged.paths for n in p.nodes if n.kind is NodeKind.EPISODE])
+        with mock.patch("src.memory.rtar_store.recall", return_value=forged):
+            with self.assertRaises(RTARStoreError) as caught:
+                self.run_recall(view, new_event=prepared)
+            self.assertEqual(caught.exception.code, RTARStoreErrorCode.PROJECTION_INTEGRITY)
+        # Control: same path with the seed's independent s1 witness is valid.
+        supported = self.forge_observation_source_witness(clean.result, seed.source_refs[0])
+        with mock.patch("src.memory.rtar_store.recall", return_value=supported):
+            self.assertEqual(self.run_recall(view, new_event=prepared).result, supported)
+        after_fault = []
+        def corrupt_excluded_after_admission(*args, **kwargs):
+            records = read_episodes(*args, **kwargs)
+            self.db.execute("MATCH (e:CFEpisode {key:$key})-[r:CF_EVENT_SOURCE]->() SET r.key='wrong'",
+                            {"key": prepared.event_key})
+            after_fault.append(self.fingerprint())
+            return records
+        # Exclusion affects association contribution, never validation itself.
+        with mock.patch("src.memory.rtar_store.read_episodes", side_effect=corrupt_excluded_after_admission):
+            with self.assertRaises(RTARStoreError) as caught:
+                recall_from_store(self.db, self.archive, view=view, cue="compressor alarm", goal="",
+                                  query_context=self.context, new_event=prepared)
+            self.assertEqual(caught.exception.code, RTARStoreErrorCode.PROJECTION_INTEGRITY)
+        self.assertEqual(self.fingerprint(), after_fault[0])
+
+    def test_i05_i08_shared_inherited_retry_witness_remains_supported(self):
+        seed, retry, target, inherited = self.inherited_retry_fixture()
+        supporter = self.request("independent-support", "maintenance record", (inherited,))
+        self.append(supporter, "s2")
+        view, prepared = self.view("s2"), prepare_event(retry)
+        clean = self.run_recall(view, new_event=prepared)
+        self.assertNotIn(prepared.event_key, [r.episode.episode.event_key for r in clean.result.recalled])
+        self.assertIn("independent-support", [r.episode.episode.input.event_id for r in clean.result.recalled])
+        forged = self.forge_observation_source_witness(clean.result, inherited)
+        # This exact witness is also contributed by a non-excluded episode.
+        with mock.patch("src.memory.rtar_store.recall", return_value=forged):
+            self.assertEqual(self.run_recall(view, new_event=prepared).result, forged)
+        self.assertEqual(clean.projection_digest, self.expected_projection(view,
+            [(1, seed, "s1", 1), (2, retry, "s2", 2), (3, target, "s2", 2), (4, supporter, "s2", 2)], snapshot_sequence=2))

@@ -136,7 +136,7 @@ class _Projection:
         self.associations.add((kind, left, right, wire, True))
         self.associations.add((kind, right, left, wire, False))
 
-    def episode(self, stored):
+    def episode(self, stored, *, include_associations=True):
         episode = stored.episode
         key, scope = episode.event_key, self.view.scope
         rows = self.rows(_EPISODE, key=key)
@@ -189,6 +189,14 @@ class _Projection:
         source_wires.sort(key=_C)
         if source_wires != episode.input.to_wire()["source_refs"]:
             _fail()
+        wire = dict(event_key=p["key"], record_digest=p["record_digest"], sequence=p["sequence"],
+            admitted_snapshot_id=p["admitted_snapshot_id"], admitted_snapshot_sequence=p["admitted_snapshot_sequence"],
+            context_key=p["context_key"], source_refs=source_wires)
+        # Validate and retain every admitted record in the diagnostic digest.
+        # Only non-excluded contributors justify returned traversal steps;
+        # their set union preserves witnesses independently supported elsewhere.
+        if not include_associations:
+            return wire
         event_node = NodeRef(NodeKind.EPISODE, key)
         self.associate(EdgeKind.EPISODE_CONTEXT, event_node, NodeRef(NodeKind.CONTEXT, episode.context_key))
         # Logical observation links are justified by actual source edges plus
@@ -201,9 +209,7 @@ class _Projection:
                 observation = NodeRef(NodeKind.OBSERVATION, _H(["rtar-observation/v1", occurrence.kind.value, occurrence.occurrence_id]))
                 self.associate(EdgeKind.EPISODE_OBSERVATION, event_node, observation, source)
                 self.associate(EdgeKind.OBSERVATION_SOURCE, observation, source_node, source)
-        return dict(event_key=p["key"], record_digest=p["record_digest"], sequence=p["sequence"],
-            admitted_snapshot_id=p["admitted_snapshot_id"], admitted_snapshot_sequence=p["admitted_snapshot_sequence"],
-            context_key=p["context_key"], source_refs=source_wires)
+        return wire
 
 
 def _validate_result(result, request, records, associations):
@@ -309,7 +315,8 @@ def recall_from_store(db, archive, *, view, cue, goal, query_context,
                 _fail()
             sequences.add(item.sequence)
             keys.add(item.episode.event_key)
-            wires.append(projection.episode(item))
+            wires.append(projection.episode(item, include_associations=(
+                new_event is None or item.episode.event_key != new_event.event_key)))
             records.append(RecallEpisode(item.episode, item.sequence, item.admitted_snapshot_id, item.admitted_snapshot_sequence))
         request = RecallRequest(RecallView(view.scope, view.snapshot_id, selected.sequence, view.max_sequence),
                                 cue, goal, provisional.query_context, new_event, limits)
