@@ -277,6 +277,27 @@ class VerificationAcceptance(unittest.TestCase):
             SCOPE, item.event_key, ref, MaterialAvailability.PRESENT, raw),)).verdict,
                          VerificationVerdict.NO_EVIDENCE)
 
+    def test_v08_v13_deep_json_is_unrecognized_without_escaping_parser_error(self):
+        raw = b"[" * 2000 + b"0" + b"]" * 2000 + b"\n"
+        self.assertLessEqual(len(raw), 1024 * 1024)
+        ref = source(raw, "r-deep")
+        malformed = episode("deep", (ref,))
+        material = SourceMaterial(SCOPE, malformed.event_key, ref,
+                                  MaterialAvailability.PRESENT, raw)
+        check = verify_source(malformed, material)
+        self.assertEqual(check.integrity, SourceIntegrity.VERIFIED_BYTES)
+        self.assertEqual(check.attribution, Attribution.UNASSESSED)
+        self.assertIsNone(check.parsed_outcome)
+        self.assertEqual(check.reasons, (Reason.UNRECOGNIZED_LOG,))
+        alone = assess(target(), (malformed,), (material,))
+        self.assertEqual(alone.verdict, VerificationVerdict.NO_EVIDENCE)
+
+        passed, pass_material = logged("exact-deep", "r-exact-deep")
+        mixed = assess(target(), (passed, malformed), (pass_material, material))
+        self.assertEqual(mixed.verdict, VerificationVerdict.RETEST)
+        self.assertEqual(mixed.claim_status, ClaimStatus.UNASSESSED)
+        self.assertIn(Reason.INCOMPLETE_EVIDENCE, mixed.reasons)
+
     def test_v09_pass_fail_and_conflicting_attempts_reject_in_any_order(self):
         passed = logged("pass-conflict", "r-pass", attempt="a1")
         failed = logged("fail-conflict", "r-fail", result="FAIL", attempt="a2")

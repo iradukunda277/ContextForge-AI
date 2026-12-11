@@ -373,7 +373,8 @@ def _parse_log(line: bytes) -> RecordedTest | None:
             _optional_id(value["environment_id"]),
             _strict_pairs(value["component_versions"]), TestResult(value["result"]),
         )
-    except (UnicodeError, ValueError, TypeError, AttributeError, VerificationError):
+    except (UnicodeError, ValueError, TypeError, AttributeError,
+            RecursionError, VerificationError):
         return None
 
 
