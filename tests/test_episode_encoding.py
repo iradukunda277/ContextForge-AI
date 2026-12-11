@@ -143,6 +143,31 @@ class EpisodeEncodingIdentityTests(unittest.TestCase):
         self.assertNotEqual(one.record_digest, two.record_digest)
         self.assertNotEqual(one.context_key, unknown.context_key)
 
+    def test_e04_same_event_id_changed_configuration_conflicts_new_id_is_distinct(self):
+        original = request(context=EventContext("task-a", "env-a", None, (("app", "1.0"),), None))
+        changed_configuration = request(context=EventContext("task-a", "env-a", None, (("app", "2.0"),), None))
+        distinct_occurrence = request(event_id="event-b", context=changed_configuration.context)
+        existing = prepare_event(original)
+        changed = prepare_event(changed_configuration)
+        distinct = prepare_event(distinct_occurrence)
+
+        self.assertEqual(existing.event_key, changed.event_key)
+        self.assertNotEqual(existing.context_key, changed.context_key)
+        self.assertNotEqual(existing.record_digest, changed.record_digest)
+        with self.assertRaises(EventError) as caught:
+            encode(changed_configuration, existing)
+        self.assertEqual(caught.exception.code.value, "EVENT_CONFLICT")
+        self.assertEqual(existing, prepare_event(original))
+
+        self.assertNotEqual(distinct.event_key, existing.event_key)
+        expected_distinct_key = hashlib.sha256(canonical([
+            "cf-event/v1", {"actor_id": "actor-a", "project_id": "project-a"},
+            "agent-a", "event-b",
+        ]).encode("utf-8")).hexdigest()
+        self.assertEqual(distinct.event_key, expected_distinct_key)
+        self.assertEqual(distinct.content_hash, existing.content_hash)
+        self.assertIs(encode(distinct_occurrence).disposition, EncodeDisposition.NEW)
+
     def test_e05_distinct_observations_and_memberships_are_not_deduplicated(self):
         first = prepare_event(request(source_refs=(source("node-a", "snapshot-a"),)))
         second = prepare_event(request(source_refs=(source("node-b", "snapshot-a"),)))
@@ -245,6 +270,65 @@ class EpisodeEncodingIdentityTests(unittest.TestCase):
         self.assertEqual(len(prepare_event(request(source_refs=(repeated_source,) * 128)).input.source_refs), 1)
         with self.assertRaises(EventError) as caught:
             request(source_refs=(repeated_source,) * 129)
+        self.assertEqual(caught.exception.code.value, "LIMIT_EXCEEDED")
+
+    def test_e11_valid_control_character_ids_can_exceed_canonical_request_limit(self):
+        control = "\x01"
+        project_id = "p" + control * 255
+        snapshot_id = "s" + control * 255
+        revision_id = "r" + control * 255
+        locator = "L1:" + control * 253
+        source_digest = "a" * 64
+        self.assertEqual(tuple(len(value.encode("utf-8")) for value in
+                               (project_id, snapshot_id, revision_id, locator)), (256,) * 4)
+
+        sources = []
+        primitive_sources = []
+        for number in range(128):
+            occurrence_id = f"{number:03d}" + control * 253
+            self.assertEqual(len(occurrence_id.encode("utf-8")), 256)
+            evidence = EvidenceKey(project_id, revision_id, LocatorKind.LINE,
+                                   locator, 1, 1, source_digest)
+            candidate = CandidateKey(
+                OccurrenceRef(project_id, OccurrenceKind.SNAP_NODE, occurrence_id), evidence,
+            )
+            sources.append(EventSource(snapshot_id, candidate))
+            primitive_sources.append({
+                "snapshot_id": snapshot_id,
+                "candidate": {
+                    "occurrence": {"project_id": project_id, "kind": "SNAP_NODE",
+                                   "occurrence_id": occurrence_id},
+                    "evidence": {"project_id": project_id, "revision_id": revision_id,
+                                 "locator_kind": "LINE", "locator_literal": locator,
+                                 "start": 1, "end": 1, "source_sha256": source_digest},
+                },
+            })
+
+        oversized = request(scope=Scope(project_id, "actor-a"),
+                            context=EventContext(None, None, None, (), None),
+                            payload="", source_refs=tuple(sources))
+        self.assertEqual(len(oversized.source_refs), 128)
+        self.assertEqual(len({entry.candidate for entry in oversized.source_refs}), 128)
+        primitive_wire = {
+            "schema": 1,
+            "scope": {"actor_id": "actor-a", "project_id": project_id},
+            "producer_id": "agent-a", "event_id": "event-a",
+            "kind": "USER_MESSAGE", "origin": "USER_REPORTED",
+            "occurred_at": "2026-01-02T03:04:05.123456Z",
+            "observed_at": "2026-01-02T03:04:06.000001Z",
+            "context": {"task_id": None, "environment_id": None, "model_id": None,
+                        "component_versions": [], "prior_snapshot_id": None},
+            "payload": "", "source_refs": primitive_sources,
+        }
+        self.assertEqual(primitive_wire, oversized.to_wire())
+        serialized_bytes = len(json.dumps(
+            primitive_wire, ensure_ascii=True, sort_keys=True,
+            separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8"))
+        self.assertEqual(serialized_bytes, 1_212_537)
+        self.assertGreater(serialized_bytes, 1_048_576)
+        with self.assertRaises(EventError) as caught:
+            prepare_event(oversized)
         self.assertEqual(caught.exception.code.value, "LIMIT_EXCEEDED")
 
     def test_e12_features_are_sorted_unique_unicode_words_with_bounded_truncation(self):
