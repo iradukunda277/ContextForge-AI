@@ -23,7 +23,7 @@ from src.memory.working_contracts import (
     CandidateKey, EvidenceKey, LocatorKind, OccurrenceKind, OccurrenceRef, Scope,
 )
 from src.memory.verification import (
-    Attribution, ClaimStatus, SourceIntegrity, VerificationTarget,
+    Attribution, ClaimStatus, ContextApplicability, SourceIntegrity, VerificationTarget,
     VerificationVerdict,
 )
 from src.memory.verification_store import (
@@ -512,6 +512,119 @@ class VerificationStoreAcceptance(unittest.TestCase):
             with self.assertRaises(VerificationStoreError) as caught:
                 self.verify(view=view, policy=self.policy("seed"))
         self.assertEqual(caught.exception.code, Code.PROJECTION_INTEGRITY)
+
+    def test_s11_forged_reuse_cannot_omit_exact_fail_outcome(self):
+        self.put((self.spec("pass", attempt="same"),
+                  self.spec("fail", result="FAIL", attempt="same")))
+        original = verification_store_module.assess
+
+        def forged(*args):
+            decision = original(*args)
+            self.assertEqual(decision.verdict, VerificationVerdict.REJECT)
+            self.assertEqual(len(decision.checks), 2)
+            return replace(decision, outcomes=tuple(outcome for outcome in decision.outcomes
+                                                    if outcome.recorded.result.value == "PASS"),
+                           verdict=VerificationVerdict.REUSE,
+                           claim_status=ClaimStatus.SUPPORTED_RECORDED_PASS)
+
+        with patch("src.memory.verification_store.assess", side_effect=forged):
+            with self.assertRaises(VerificationStoreError) as caught:
+                self.verify(policy=self.policy("pass", "fail"))
+        self.assertEqual(caught.exception.code, Code.PROJECTION_INTEGRITY)
+
+    def test_s11_forged_applicability_cannot_match_incompatible_log(self):
+        self.put((self.spec("other-version", versions=(("parser", "2.0"),)),))
+        original = verification_store_module.assess
+
+        def forged(*args):
+            decision = original(*args)
+            self.assertEqual(decision.verdict, VerificationVerdict.RETEST)
+            wrong = replace(decision.outcomes[0],
+                            applicability=ContextApplicability.MATCH)
+            return replace(decision, outcomes=(wrong,), verdict=VerificationVerdict.REUSE,
+                           claim_status=ClaimStatus.SUPPORTED_RECORDED_PASS)
+
+        with patch("src.memory.verification_store.assess", side_effect=forged):
+            with self.assertRaises(VerificationStoreError) as caught:
+                self.verify(policy=self.policy("other-version"))
+        self.assertEqual(caught.exception.code, Code.PROJECTION_INTEGRITY)
+
+    def test_s11_forged_outcome_cannot_add_unsupported_source(self):
+        self.put((self.spec("pass"),))
+        original = verification_store_module.assess
+        unsupported = EventSource("other-snapshot", self.records["pass"][2].candidate)
+
+        def forged(*args):
+            decision = original(*args)
+            wrong = replace(decision.outcomes[0],
+                            sources=decision.outcomes[0].sources + (unsupported,))
+            return replace(decision, outcomes=(wrong,))
+
+        with patch("src.memory.verification_store.assess", side_effect=forged):
+            with self.assertRaises(VerificationStoreError) as caught:
+                self.verify(policy=self.policy("pass"))
+        self.assertEqual(caught.exception.code, Code.PROJECTION_INTEGRITY)
+
+    def test_s11_source_free_recalled_episode_prevents_forged_reuse(self):
+        self.put((self.spec("pass"),))
+        no_source = EpisodeInput(
+            self.scope, "producer", "source-free", EventKind.AGENT_MESSAGE,
+            OriginKind.MODEL_GENERATED, None, "2026-01-02T03:04:06.000000Z",
+            EventContext("task", "ENV-A", "model", (("parser", "1.0"),), None),
+            "source free unique cue", (),
+        )
+        receipt = append_episode(self.db, self.archive,
+                                 view=self.view(), request=no_source)
+        policy = self.policy("pass")
+        real = self.verify(cue="source free unique cue", policy=policy)
+        self.assertIn(receipt.event_key, real.assessed_event_keys)
+        self.assertEqual(real.decision.verdict, VerificationVerdict.RETEST)
+        original = verification_store_module.assess
+
+        def forged(*args):
+            decision = original(*args)
+            return replace(decision, verdict=VerificationVerdict.REUSE,
+                           claim_status=ClaimStatus.SUPPORTED_RECORDED_PASS)
+
+        with patch("src.memory.verification_store.assess", side_effect=forged):
+            with self.assertRaises(VerificationStoreError) as caught:
+                self.verify(cue="source free unique cue", policy=policy)
+        self.assertEqual(caught.exception.code, Code.PROJECTION_INTEGRITY)
+
+    def test_s11_same_attempt_configuration_conflict_cannot_be_omitted(self):
+        self.put((self.spec("v1", attempt="same"),
+                  self.spec("v2", attempt="same", versions=(("parser", "2.0"),))))
+        original = verification_store_module.assess
+
+        def forged(*args):
+            decision = original(*args)
+            self.assertEqual(decision.verdict, VerificationVerdict.REJECT)
+            return replace(decision, outcomes=tuple(outcome for outcome in decision.outcomes
+                                                    if outcome.applicability is
+                                                    ContextApplicability.MATCH),
+                           verdict=VerificationVerdict.REUSE,
+                           claim_status=ClaimStatus.SUPPORTED_RECORDED_PASS)
+
+        with patch("src.memory.verification_store.assess", side_effect=forged):
+            with self.assertRaises(VerificationStoreError) as caught:
+                self.verify(policy=self.policy("v1", "v2"))
+        self.assertEqual(caught.exception.code, Code.PROJECTION_INTEGRITY)
+
+    def test_s11_forged_lineage_and_verdict_rejected(self):
+        self.put((self.spec("pass"),))
+        original = verification_store_module.assess
+
+        for mutation in (
+            lambda decision: replace(decision, outcomes=(replace(
+                decision.outcomes[0], lineage_key="0" * 64),)),
+            lambda decision: replace(decision, verdict=VerificationVerdict.REJECT),
+        ):
+            with self.subTest(mutation=mutation), patch(
+                    "src.memory.verification_store.assess",
+                    side_effect=lambda *args: mutation(original(*args))):
+                with self.assertRaises(VerificationStoreError) as caught:
+                    self.verify(policy=self.policy("pass"))
+                self.assertEqual(caught.exception.code, Code.PROJECTION_INTEGRITY)
 
     def test_s12_read_only_fingerprint_transaction_and_identity(self):
         self.put((self.spec("seed"),))

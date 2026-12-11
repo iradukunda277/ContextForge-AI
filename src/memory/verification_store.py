@@ -21,7 +21,8 @@ from .recall import RecallResult, RecallStatus, recall
 from .rtar_store import RTARStoreError, RTARStoreErrorCode, StoredRecall, recall_from_store
 from .verification import (
     Attribution, ClaimStatus, ContextApplicability, MaterialAvailability,
-    SourceCheck, SourceIntegrity, SourceMaterial, TestResult, VerificationDecision,
+    OutcomeAssessment, Reason, SourceCheck, SourceIntegrity, SourceMaterial,
+    TestResult, VerificationDecision,
     VerificationError, VerificationErrorCode, VerificationTarget, VerificationVerdict,
     assess, verify_source,
 )
@@ -342,6 +343,116 @@ def _materials(db, archive, target: VerificationTarget,
     return tuple(materials), tuple(gaps)
 
 
+def _applicability(target: VerificationTarget, record) -> ContextApplicability:
+    if (target.environment_id is not None and record.environment_id is not None and
+            target.environment_id != record.environment_id):
+        return ContextApplicability.MISMATCH
+    expected, observed = dict(target.component_versions), dict(record.component_versions)
+    if any(expected[name] != observed[name] for name in expected.keys() & observed.keys()):
+        return ContextApplicability.MISMATCH
+    if (target.environment_id is not None and record.environment_id is not None and
+            target.environment_id == record.environment_id and expected and
+            expected == observed):
+        return ContextApplicability.MATCH
+    return ContextApplicability.UNKNOWN
+
+
+def _verified_outcomes(checks: tuple[SourceCheck, ...], target: VerificationTarget
+                       ) -> tuple[OutcomeAssessment, ...]:
+    grouped: dict[tuple[str, str], tuple[object, set[EventSource]]] = {}
+    for check in checks:
+        record = check.parsed_outcome
+        if record is None:
+            continue
+        evidence = check.source.candidate.evidence
+        lineage = _H(["verify-lineage/v1", target.scope.to_wire(),
+                      evidence.source_sha256, evidence.start, evidence.end])
+        key = (_C(record.to_wire()), lineage)
+        if key not in grouped:
+            grouped[key] = (record, set())
+        grouped[key][1].add(check.source)
+    return tuple(sorted((
+        OutcomeAssessment(record, _applicability(target, record), lineage,
+                          tuple(sorted(sources, key=_source_key)))
+        for (_, lineage), (record, sources) in grouped.items()
+    ), key=lambda outcome: (_C(outcome.recorded.to_wire()), outcome.lineage_key)))
+
+
+def _lineage_count(outcomes: tuple[OutcomeAssessment, ...], target: VerificationTarget) -> int:
+    relevant = tuple(outcome for outcome in outcomes if
+                     (outcome.recorded.solution_id, outcome.recorded.test_id) ==
+                     (target.solution_id, target.test_id))
+    parent = list(range(len(relevant)))
+
+    def root(index: int) -> int:
+        while parent[index] != index:
+            index = parent[index]
+        return index
+
+    for index, left in enumerate(relevant):
+        for earlier in range(index):
+            right = relevant[earlier]
+            if (left.lineage_key == right.lineage_key or
+                    left.recorded.attempt_id == right.recorded.attempt_id):
+                parent[root(index)] = root(earlier)
+    return len({root(index) for index in range(len(relevant))})
+
+
+def _expected_decision(target: VerificationTarget, selected: tuple[StoredEpisode, ...],
+                       checks: tuple[SourceCheck, ...],
+                       outcomes: tuple[OutcomeAssessment, ...]
+                       ) -> tuple[VerificationVerdict, ClaimStatus, tuple[Reason, ...], int]:
+    unresolved = (any(not item.episode.input.source_refs for item in selected) or
+                  any(check.integrity is not SourceIntegrity.VERIFIED_BYTES or
+                      check.attribution is not Attribution.MATCH or
+                      check.parsed_outcome is None for check in checks))
+    reasons = {reason for check in checks for reason in check.reasons}
+    relevant = tuple(outcome for outcome in outcomes if
+                     (outcome.recorded.solution_id, outcome.recorded.test_id) ==
+                     (target.solution_id, target.test_id))
+    for outcome in outcomes:
+        if outcome not in relevant:
+            reasons.add(Reason.TARGET_MISMATCH)
+        elif outcome.applicability is ContextApplicability.UNKNOWN:
+            reasons.add(Reason.CONFIG_UNKNOWN)
+        elif outcome.applicability is ContextApplicability.MISMATCH:
+            reasons.add(Reason.CONFIG_MISMATCH)
+    exact = tuple(outcome for outcome in relevant if
+                  outcome.applicability is ContextApplicability.MATCH)
+    passes = tuple(outcome for outcome in exact if
+                   outcome.recorded.result is TestResult.PASS)
+    failures = tuple(outcome for outcome in exact if
+                     outcome.recorded.result is TestResult.FAIL)
+    if passes:
+        reasons.add(Reason.EXACT_PASS)
+    if failures:
+        reasons.add(Reason.EXACT_FAIL)
+    attempts: dict[str, set[tuple[object, ...]]] = {}
+    for outcome in relevant:
+        record = outcome.recorded
+        attempts.setdefault(record.attempt_id, set()).add(
+            (record.environment_id, record.component_versions, record.result))
+    if (passes and failures) or any(len(values) > 1 for values in attempts.values()):
+        verdict, status = VerificationVerdict.REJECT, ClaimStatus.CONFLICTING
+        reasons.add(Reason.EXACT_CONFLICT)
+    elif failures:
+        verdict, status = VerificationVerdict.REJECT, ClaimStatus.SUPPORTED_RECORDED_FAIL
+    elif passes and not unresolved:
+        verdict, status = VerificationVerdict.REUSE, ClaimStatus.SUPPORTED_RECORDED_PASS
+    elif relevant:
+        verdict, status = VerificationVerdict.RETEST, ClaimStatus.UNASSESSED
+    else:
+        verdict, status = VerificationVerdict.NO_EVIDENCE, ClaimStatus.UNASSESSED
+        if not selected:
+            reasons.add(Reason.NO_CANDIDATE)
+        elif any(check.integrity is SourceIntegrity.VERIFIED_BYTES for check in checks):
+            reasons.add(Reason.NO_RECORDED_OUTCOME)
+    if unresolved and relevant:
+        reasons.add(Reason.INCOMPLETE_EVIDENCE)
+    return (verdict, status, tuple(sorted(reasons, key=lambda reason: reason.value)),
+            _lineage_count(outcomes, target))
+
+
 def _validate_decision(decision: VerificationDecision, target: VerificationTarget,
                        selected: tuple[StoredEpisode, ...],
                        materials: tuple[SourceMaterial, ...],
@@ -350,6 +461,11 @@ def _validate_decision(decision: VerificationDecision, target: VerificationTarge
             decision.policy_version != "verify/v1" or
             not isinstance(decision.verdict, VerificationVerdict) or
             not isinstance(decision.claim_status, ClaimStatus)):
+        _fail(VerificationStoreErrorCode.PROJECTION_INTEGRITY)
+    if (not isinstance(decision.checks, tuple) or
+            not isinstance(decision.outcomes, tuple) or
+            not isinstance(decision.reasons, tuple) or
+            type(decision.independent_lineages) is not int):
         _fail(VerificationStoreErrorCode.PROJECTION_INTEGRITY)
     expected = {(m.event_key, m.source): m for m in materials}
     actual: dict[tuple[str, EventSource], SourceCheck] = {}
@@ -363,11 +479,13 @@ def _validate_decision(decision: VerificationDecision, target: VerificationTarge
         actual[key] = check
     if set(actual) != set(expected):
         _fail(VerificationStoreErrorCode.PROJECTION_INTEGRITY)
-    for outcome in decision.outcomes:
-        if (not isinstance(outcome.applicability, ContextApplicability) or
-                not any(check.parsed_outcome == outcome.recorded and
-                        check.source in outcome.sources for check in decision.checks)):
-            _fail(VerificationStoreErrorCode.PROJECTION_INTEGRITY)
+    if (decision.checks != tuple(actual[key] for key in sorted(actual, key=lambda key:
+                            (key[0], _source_key(key[1])))) or
+            decision.outcomes != _verified_outcomes(decision.checks, target) or
+            (decision.verdict, decision.claim_status, decision.reasons,
+             decision.independent_lineages) !=
+            _expected_decision(target, selected, decision.checks, decision.outcomes)):
+        _fail(VerificationStoreErrorCode.PROJECTION_INTEGRITY)
     if decision.verdict is VerificationVerdict.REUSE:
         if (decision.claim_status is not ClaimStatus.SUPPORTED_RECORDED_PASS or
                 any(material.availability is not MaterialAvailability.PRESENT
