@@ -300,6 +300,38 @@ class ClaimContractsAcceptance(unittest.TestCase):
                                effective_at=first.effective_at,
                                replacements=(proposal,))
 
+    def test_k07_replacement_event_digest_mismatch_rejected(self):
+        old = self.entry("old", sequence=1)
+        new = self.entry("new", result=TestResult.FAIL, sequence=2)
+        conflicting_evidence = replace(
+            self.ref("old"),
+            record_digest="d" * 64,
+        )
+        proposal = ReplacementProposal(
+            claim_id(old.claim), claim_id(new.claim), conflicting_evidence, 3,
+            "2026-01-03T00:00:00.000000Z",
+            "2026-01-04T00:00:00.000000Z",
+        )
+        with self.assertRaises(ClaimError) as caught:
+            project_claims(self.scope, (old, new), known_through=3,
+                           effective_at=proposal.effective_at,
+                           replacements=(proposal,))
+        self.assertEqual(caught.exception.code, ClaimErrorCode.CONFLICTING_REFERENCE)
+
+    def test_k07_replacement_event_sequence_mismatch_rejected(self):
+        old = self.entry("old", sequence=1)
+        new = self.entry("new", result=TestResult.FAIL, sequence=2)
+        proposal = ReplacementProposal(
+            claim_id(old.claim), claim_id(new.claim), self.ref("old"), 3,
+            "2026-01-03T00:00:00.000000Z",
+            "2026-01-04T00:00:00.000000Z",
+        )
+        with self.assertRaises(ClaimError) as caught:
+            project_claims(self.scope, (old, new), known_through=3,
+                           effective_at=proposal.effective_at,
+                           replacements=(proposal,))
+        self.assertEqual(caught.exception.code, ClaimErrorCode.CONFLICTING_REFERENCE)
+
     def test_k08_strict_canonical_entry_codec(self):
         entry = self.entry("codec")
         raw = encode_entry(entry)

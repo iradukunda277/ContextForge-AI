@@ -526,6 +526,11 @@ def project_claims(scope: Scope, entries: tuple[ClaimEntry, ...], *, known_throu
             _fail(ClaimErrorCode.LIMIT_EXCEEDED)
         if proposal.evidence.scope != scope:
             _fail(ClaimErrorCode.SCOPE_MISMATCH)
+        replacement_version = (proposal.evidence.record_digest, proposal.known_sequence)
+        previous = event_versions.get(proposal.evidence.event_key)
+        if previous is not None and previous != replacement_version:
+            _fail(ClaimErrorCode.CONFLICTING_REFERENCE)
+        event_versions[proposal.evidence.event_key] = replacement_version
         old, new = claims.get(proposal.old_claim_id), claims.get(proposal.new_claim_id)
         if (old is None or new is None or proposal.old_claim_id == proposal.new_claim_id or
                 slot_id(old) != slot_id(new) or
