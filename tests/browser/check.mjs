@@ -1,0 +1,188 @@
+/* Real browser regression against the Python/Relate API. Uses a disposable demo store. */
+import { chromium } from 'playwright-core';
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+const base = process.argv[2] || 'http://127.0.0.1:8765/';
+const shots = resolve('output/playwright');
+mkdirSync(shots, {recursive:true});
+const channel = process.env.CF_BROWSER_CHANNEL || (process.platform === 'win32' ? 'msedge' : undefined);
+const browser = await chromium.launch({channel, headless:true});
+const page = await browser.newPage({viewport:{width:1600,height:900}});
+const problems=[], warnings=[], checks=[], external=[], called=new Set();
+let intentionalOffline=false;
+page.on('pageerror', error => problems.push(error.message));
+page.on('console', message => {
+  if (message.type()==='error' && !intentionalOffline) problems.push(message.text());
+  if (message.type()==='warning') warnings.push(message.text());
+});
+page.on('requestfailed', request => { if (!intentionalOffline) problems.push(`${request.url()}: ${request.failure()?.errorText}`); });
+page.on('request', request => {
+  const url=new URL(request.url());
+  if (url.protocol.startsWith('http') && url.origin!==new URL(base).origin) external.push(request.url());
+  if (url.pathname.startsWith('/api/')) called.add(`${request.method()} ${url.pathname}`);
+});
+page.on('response', response => {if (response.status()>=400 && !intentionalOffline) problems.push(`HTTP ${response.status()} ${response.url()}`);});
+const shot=name=>page.screenshot({path:resolve(shots,name),animations:'disabled'});
+const check=message=>{checks.push(message);console.log(`PASS ${message}`);};
+const labels=()=>page.locator('#labels .node-label:visible');
+const positions=()=>labels().evaluateAll(elements=>elements.map(el=>[el.dataset.nodeId,Number(el.dataset.x),Number(el.dataset.y)]));
+const anchor=()=>page.evaluate(()=>{
+  const host=document.querySelector('#graph').getBoundingClientRect();
+  const label=[...document.querySelectorAll('.node-label')].find(el=>el.style.display!=='none' &&
+    el.dataset.nodeId.startsWith('entity:') && Number(el.dataset.x)>40 && Number(el.dataset.x)<host.width-40 &&
+    Number(el.dataset.y)>100 && Number(el.dataset.y)<host.height-180);
+  return label && {id:label.dataset.nodeId,x:host.left+Number(label.dataset.x),y:host.top+Number(label.dataset.y)};
+});
+try {
+  await page.goto(base,{waitUntil:'networkidle'});
+  await page.locator('#loading-overlay').waitFor({state:'hidden',timeout:60000});
+  await page.waitForTimeout(2200);
+  assert.equal(await page.locator('#graph-error').isVisible(),false);
+  assert.ok(await labels().count()>=5);
+  const graph=await (await page.request.get(new URL('/api/graph',base).href)).json();
+  assert.ok(graph.nodes.length>20 && graph.links.length>20);
+  assert.equal(await page.locator('#project-select').inputValue(),graph.project.project_id);
+  assert.equal(await page.locator('#snapshot-select').inputValue(),graph.head);
+  assert.equal(await page.locator('.memory-nav button:disabled').count(),3);
+  assert.equal(await page.locator('body').evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(0, 0, 0)');
+  assert.equal(await page.locator('#topbar').evaluate(el=>el.getBoundingClientRect().height),48);
+  const canvas=await page.locator('#graph canvas').evaluate(el=>({width:el.width,height:el.height,context:!!(el.getContext('webgl2')||el.getContext('webgl'))}));
+  assert.ok(canvas.context);
+  await shot('qwen-1600.png');
+  check(`Approved black layout, 48px navigation, ${graph.nodes.length} Relate nodes, ${graph.links.length} relationships, three disabled capabilities`);
+
+  await page.locator('#btn-motion').click();
+  const node=await anchor(); assert.ok(node,'A node must be visible outside overlays');
+  const detailResponse=page.waitForResponse(r=>r.url().includes('/api/memory?id=')&&r.request().method()==='GET');
+  await page.mouse.click(node.x,node.y);
+  const detail=await (await detailResponse).json();
+  assert.equal(detail.memory.id,node.id);
+  await page.locator('#inspect-body .related-list').waitFor();
+  assert.equal(await page.locator('#input-node').inputValue(),node.id);
+  assert.equal(await page.locator('.detail-title').textContent(),detail.memory.label);
+  assert.ok(await page.locator('.node-label.dimmed').count()>0);
+  await page.locator('#inspect-body summary').click();
+  await shot('qwen-inspector-1600.png');
+  check('Canvas click fetches the actual record; inspector shows real related records, provenance and connected highlights');
+  await page.locator('#btn-focus').click(); await page.waitForTimeout(200);
+  await page.locator('#btn-fit').click(); await page.waitForTimeout(200);
+  await page.locator('#btn-clear-selection').click();
+  const rect=await page.locator('#graph canvas').boundingBox();
+  const beforeOrbit=await positions();
+  await page.mouse.move(rect.x+35,rect.y+100);await page.mouse.down();
+  await page.mouse.move(rect.x+150,rect.y+150,{steps:18});await page.mouse.up();await page.waitForTimeout(300);
+  assert.notDeepEqual(await positions(),beforeOrbit);
+  const beforeZoom=await positions();await page.mouse.wheel(0,-180);await page.waitForTimeout(300);
+  assert.notDeepEqual(await positions(),beforeZoom);
+  const beforePan=await positions();await page.mouse.move(rect.x+35,rect.y+100);await page.mouse.down({button:'right'});
+  await page.mouse.move(rect.x+95,rect.y+125,{steps:12});await page.mouse.up({button:'right'});await page.waitForTimeout(300);
+  assert.notDeepEqual(await positions(),beforePan);
+  await page.locator('#btn-reset-camera').click();await page.waitForTimeout(200);
+  check('Real mouse orbit, wheel zoom, right-drag pan, Focus, Fit and Reset camera work without errors');
+
+  await page.locator('#btn-labels').click();assert.equal(await labels().count(),0);
+  await page.locator('#btn-labels').click();assert.ok(await labels().count()>0);
+  const originalNodeSize=await page.locator('#graph canvas').screenshot();
+  await page.locator('#ctrl-node-size').focus();await page.keyboard.press('End');
+  assert.equal(await page.locator('#val-node-size').textContent(),'2.5');
+  await page.waitForTimeout(100);
+  assert.notDeepEqual(await page.locator('#graph canvas').screenshot(),originalNodeSize,'Node size must change the rendered canvas, not just its output label');
+  await page.keyboard.press('Home');await page.keyboard.press('ArrowRight');await page.keyboard.press('ArrowRight');await page.keyboard.press('ArrowRight');await page.keyboard.press('ArrowRight');await page.keyboard.press('ArrowRight');await page.keyboard.press('ArrowRight');
+  await page.locator('#toggle-links').click();assert.equal(await page.locator('#toggle-links').getAttribute('aria-checked'),'false');await page.locator('#toggle-links').click();
+  await page.locator('#toggle-rotate').click();assert.equal(await page.locator('#toggle-rotate').getAttribute('aria-checked'),'true');await page.locator('#toggle-rotate').click();
+  await page.locator('#toggle-physics').click();assert.equal(await page.locator('#toggle-physics').getAttribute('aria-checked'),'false');await page.locator('#toggle-physics').click();
+  await page.locator('[data-category="failure"]').click();
+  assert.ok((await page.locator('#view-status').textContent()).includes(` / ${graph.nodes.length}`));
+  await page.locator('[data-category="failure"]').click();
+  await page.locator('#filter-popover summary').click();
+  await page.locator('#type-filters input[value="observation"]').uncheck();
+  assert.ok((await page.locator('#view-status').textContent()).startsWith(String(graph.nodes.filter(n=>n.group!=='observation').length)));
+  await page.locator('#btn-all-types').click();
+  await page.locator('#ws-search').fill('definitely-no-such-memory-987654');assert.equal(await page.locator('#graph-empty').isVisible(),true);
+  await page.locator('#ws-search').fill('');assert.equal(await page.locator('#graph-empty').isVisible(),false);
+  await page.keyboard.press('Control+k');assert.equal(await page.locator('#global-search').evaluate(el=>el===document.activeElement),true);
+  check('Labels, node size, links, auto rotation, physics, category/type filters, search and Ctrl K work');
+
+  await page.locator('[data-view="episodic"]').click();
+  assert.ok((await page.locator('#view-status').textContent()).startsWith(String(graph.stats.episodes)));
+  await page.locator('[data-view="recall"]').click();
+  await page.locator('#input-cue').fill('Rotate the demo tenant signing key');
+  await page.locator('#input-goal').fill('replace the expiring demo signing key');
+  const recallResponse=page.waitForResponse(r=>r.url().endsWith('/api/recall')&&r.request().method()==='POST');
+  await page.locator('#btn-recall').click();const recall=await (await recallResponse).json();
+  assert.ok(recall.routes.length>0&&recall.recalled.length>0);
+  const ids=new Set(graph.nodes.map(n=>n.id));
+  assert.ok(recall.routes.every(route=>route.nodes.every(id=>ids.has(id))));
+  assert.ok(recall.routes.some(route=>route.route_type==='retrieval'));
+  await page.locator('#recall-result').waitFor({state:'visible'});
+  await page.waitForTimeout(300);
+  await shot('qwen-recall-1600.png');
+  check(`Backend recall: ${recall.status}, ${recall.recalled.length} episodes, ${recall.routes.length} labelled retrieval/evidence routes`);
+  await page.locator('[data-view="evidence"]').click();
+  const verificationResponse=page.waitForResponse(r=>r.url().endsWith('/api/verify')&&r.request().method()==='POST');
+  await page.locator('[data-verify]').first().click();const verification=await (await verificationResponse).json();
+  assert.ok(verification.policy_version&&verification.checks.length>0);
+  check(`Evidence verification calls the accepted verifier: ${verification.verdict}, ${verification.checks.length} source checks`);
+  await page.locator('[data-view="graph"]').click();
+
+  const malicious='<img src=x onerror="window.__cfXss=1"> & <script>window.__cfXss=2</script>';
+  await page.locator('#tab-store').click();await page.locator('#input-title').fill('Browser validation');
+  await page.locator('#input-memory').fill(malicious);await shot('qwen-new-memory-1600.png');
+  const receiptResponse=page.waitForResponse(r=>r.url().endsWith('/api/memory')&&r.request().method()==='POST');
+  await page.locator('#btn-store').click();const receipt=await (await receiptResponse).json();
+  await page.waitForFunction(count=>Number(document.querySelector('#stat-stored').textContent)>count,graph.stats.episodes);
+  await page.locator('[data-close-modal]').first().click();
+  const storedId=`episode:${receipt.event_key}`;
+  await page.locator('#input-node').selectOption(storedId);
+  await page.waitForFunction(()=>document.querySelector('#inspect-body').textContent.includes('<img src=x'));
+  assert.equal(await page.locator('#inspect-body img').count(),0);
+  assert.equal(await page.evaluate(()=>window.__cfXss),undefined);
+  const stored=await (await page.request.get(new URL(`/api/memory?id=${encodeURIComponent(storedId)}`,base).href)).json();
+  assert.equal(stored.memory.detail.origin,'USER_REPORTED');assert.equal(stored.memory.detail.verification,null);
+  assert.ok(stored.memory.detail.payload.includes(malicious));
+  await shot('qwen-safe-inspector-1600.png');
+  await page.reload({waitUntil:'networkidle'});await page.locator('#loading-overlay').waitFor({state:'hidden'});
+  await page.locator('#input-node').selectOption(storedId);
+  await page.waitForFunction(()=>document.querySelector('#inspect-body').textContent.includes('<img src=x'));
+  assert.equal(await page.evaluate(()=>window.__cfXss),undefined);
+  check('Real memory storage, reload, literal HTML/script rendering and USER_REPORTED status; no promotion to verified success');
+
+  await page.setViewportSize({width:1920,height:1080});await page.waitForTimeout(800);
+  await page.locator('#btn-clear-selection').click();await shot('qwen-1920.png');
+  await page.locator('#btn-present-ws').click();await page.waitForTimeout(800);
+  assert.equal(await page.locator('#left-rail').isVisible(),false);assert.equal(await page.locator('#right-rail').isVisible(),false);
+  assert.ok((await page.locator('#graph canvas').boundingBox()).width>1800);
+  await shot('qwen-presentation-1920.png');await page.locator('#btn-present-ws').click();
+  assert.equal(await page.locator('#left-rail').isVisible(),true);
+  check('1920px layout and presentation enter/exit with full graph viewport');
+
+  await page.emulateMedia({reducedMotion:'reduce'});await page.reload({waitUntil:'networkidle'});
+  await page.locator('#loading-overlay').waitFor({state:'hidden'});await page.waitForTimeout(700);
+  assert.equal(await page.locator('#btn-motion').textContent(),'Resume motion');assert.ok(await labels().count()>0);
+  await page.setViewportSize({width:390,height:844});await page.reload({waitUntil:'networkidle'});
+  await page.locator('#loading-overlay').waitFor({state:'hidden'});
+  assert.equal(await page.locator('#left-rail').isVisible(),false);assert.equal(await page.locator('#right-rail').isVisible(),false);
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await page.locator('#btn-left-panel').click();assert.equal(await page.locator('#left-rail').isVisible(),true);
+  await shot('qwen-mobile-390.png');await page.locator('#btn-left-panel').click();
+  check('Reduced-motion graph stays usable; 390px mobile layout has no horizontal overflow and working drawers');
+
+  intentionalOffline=true;
+  await page.route('**/api/**',route=>route.abort());await page.locator('#btn-reseed').click();
+  await page.waitForFunction(()=>document.querySelector('#connection-status').classList.contains('offline'));
+  await page.waitForTimeout(300);await page.unroute('**/api/**');
+  await page.locator('#btn-reseed').click();await page.waitForFunction(()=>!document.querySelector('#connection-status').classList.contains('offline'));
+  intentionalOffline=false;
+  check('Interrupted API requests show Disconnected; retry restores the genuine connection state');
+  assert.deepEqual(external,[]);assert.deepEqual(problems,[]);
+  for (const endpoint of ['GET /api/graph','GET /api/memory','POST /api/memory','POST /api/recall','POST /api/verify','GET /api/activity','GET /api/projects','GET /api/snapshots']) assert.ok(called.has(endpoint),endpoint);
+  const report={checks,canvas,graph:{nodes:graph.nodes.length,links:graph.links.length},recall:{status:recall.status,episodes:recall.recalled.length,routes:recall.routes.length},storedId,apiCalls:[...called].sort(),externalRequests:external,browserErrors:problems,warnings:[...new Set(warnings)]};
+  writeFileSync(resolve(shots,'browser-report.json'),JSON.stringify(report,null,2));
+  console.log(JSON.stringify(report,null,2));
+} catch (error) {
+  await shot('failure.png').catch(()=>{});
+  writeFileSync(resolve(shots,'browser-failure.json'),JSON.stringify({error:error.stack,checks,problems,warnings},null,2));
+  throw error;
+} finally {await browser.close();}

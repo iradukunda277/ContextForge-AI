@@ -1,0 +1,22 @@
+{
+  "three": {
+    "version": "0.149.0"
+  },
+  "3d-force-graph": {
+    "version": "1.73.0"
+  },
+  "fonts": {
+    "provider": "@fontsource",
+    "inter": "5.2.5",
+    "jetbrains-mono": "5.2.5"
+  },
+  "sha256": {
+    "3d-force-graph.min.js": "5f5344882ec803b1ba6f769b96527ebc843cc13a62300d92e44d1b7ff5f33260",
+    "three.min.js": "8a5f7249903b54d30f79f708699d2fed2d6a1d0741a4cd41377d1f01bb5a2271",
+    "fonts/inter-latin-400-normal.woff2": "dd05e326cf8eac3b55acecf29c842ed73e6e6dd06491cf47f7e8800680ab3e33",
+    "fonts/inter-latin-500-normal.woff2": "b0e7558f4710a1e255b93e3deefe3aebb19f3bb41c150f685a74d3b1a1c79e87",
+    "fonts/inter-latin-600-normal.woff2": "62553d159189834af73c9a6264704be5b2bee9a08da66a14768d8e5c6ffd2cdb",
+    "fonts/jetbrains-mono-latin-400-normal.woff2": "14425ba9c695763c1547f48a206b7aa60350a33ae23de09f0407877f3fcd89eb",
+    "fonts/jetbrains-mono-latin-500-normal.woff2": "cb182feeed4d798ff6961d3c79f7026279448fca0676438aaecb21f3fc39553a"
+  }
+}
