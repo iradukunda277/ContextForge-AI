@@ -6,3 +6,13 @@ __pycache__/
 *.rl-*
 models/
 .obsidian/
+node_modules/
+tests/browser/screenshots/
+.qwen/
+.env.*
+!.env.example
+output/
+qwen-code-export-*.jsonl
+.playwright-cli/
+qwen-code-export-*
+*.log

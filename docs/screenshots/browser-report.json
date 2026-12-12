@@ -1,0 +1,44 @@
+{
+  "checks": [
+    "Approved black layout, 48px navigation, 68 Relate nodes, 89 relationships, three disabled capabilities",
+    "Canvas click fetches the actual record; inspector shows real related records, provenance and connected highlights",
+    "Real mouse orbit, wheel zoom, right-drag pan, Focus, Fit and Reset camera work without errors",
+    "Labels, node size, links, auto rotation, physics, category/type filters, search and Ctrl K work",
+    "Backend recall: OK, 3 episodes, 6 labelled retrieval/evidence routes",
+    "Evidence verification calls the accepted verifier: REUSE, 3 source checks",
+    "Real memory storage, reload, literal HTML/script rendering and USER_REPORTED status; no promotion to verified success",
+    "1920px layout and presentation enter/exit with full graph viewport",
+    "Reduced-motion graph stays usable; 390px mobile layout has no horizontal overflow and working drawers",
+    "Interrupted API requests show Disconnected; retry restores the genuine connection state"
+  ],
+  "canvas": {
+    "width": 1024,
+    "height": 667,
+    "context": true
+  },
+  "graph": {
+    "nodes": 68,
+    "links": 89
+  },
+  "recall": {
+    "status": "OK",
+    "episodes": 3,
+    "routes": 6
+  },
+  "storedId": "episode:1f27b6c0eab59cc35d970c676d00989bf5e86232f5cd1b78119cf07dfc0f4e07",
+  "apiCalls": [
+    "GET /api/activity",
+    "GET /api/graph",
+    "GET /api/memory",
+    "GET /api/projects",
+    "GET /api/snapshots",
+    "POST /api/memory",
+    "POST /api/recall",
+    "POST /api/verify"
+  ],
+  "externalRequests": [],
+  "browserErrors": [],
+  "warnings": [
+    "WARNING: Multiple instances of Three.js being imported."
+  ]
+}
