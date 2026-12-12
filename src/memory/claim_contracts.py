@@ -510,11 +510,11 @@ def project_claims(scope: Scope, entries: tuple[ClaimEntry, ...], *, known_throu
             _fail(ClaimErrorCode.CONFLICTING_REFERENCE)
         event_versions[entry.event_key] = (entry.record_digest, entry.known_sequence)
         unique[entry_id(entry)] = entry
-    claims: dict[str, ClaimKey] = {}
+    claims_by_id: dict[str, ClaimKey] = {}
     first_appearance: dict[str, int] = {}
     for entry in unique.values():
         key = claim_id(entry.claim)
-        claims[key] = entry.claim
+        claims_by_id[key] = entry.claim
         first_appearance[key] = min(first_appearance.get(key, entry.known_sequence),
                                     entry.known_sequence)
     pending: dict[str, ReplacementProposal] = {}
@@ -531,7 +531,7 @@ def project_claims(scope: Scope, entries: tuple[ClaimEntry, ...], *, known_throu
         if previous is not None and previous != replacement_version:
             _fail(ClaimErrorCode.CONFLICTING_REFERENCE)
         event_versions[proposal.evidence.event_key] = replacement_version
-        old, new = claims.get(proposal.old_claim_id), claims.get(proposal.new_claim_id)
+        old, new = claims_by_id.get(proposal.old_claim_id), claims_by_id.get(proposal.new_claim_id)
         if (old is None or new is None or proposal.old_claim_id == proposal.new_claim_id or
                 slot_id(old) != slot_id(new) or
                 proposal.known_sequence <= first_appearance[proposal.old_claim_id] or
@@ -604,8 +604,8 @@ def project_claims(scope: Scope, entries: tuple[ClaimEntry, ...], *, known_throu
                                  first_appearance[proposal.old_claim_id] <= known_through and
                                  first_appearance[proposal.new_claim_id] <= known_through and
                                  (target is None or
-                                  (claims[proposal.old_claim_id].predicate is Predicate.TEST_OUTCOME and
-                                   claims[proposal.old_claim_id].target == target)))
+                                  (claims_by_id[proposal.old_claim_id].predicate is Predicate.TEST_OUTCOME and
+                                   claims_by_id[proposal.old_claim_id].target == target)))
     return ClaimPreview(scope, known_through, effective_at, target,
                         tuple(value for _, value in sorted(concepts.items())),
                         tuple(result), visible_replacements)

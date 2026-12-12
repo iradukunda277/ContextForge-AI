@@ -279,6 +279,58 @@ class ClaimContractsAcceptance(unittest.TestCase):
                                claim_id(old.claim), claim_id(unrelated.claim), correction,
                                3, first.effective_at, first.observed_at),))
 
+    def test_k07_target_filtered_replacements_remain_pending_and_preserve_conflict(self):
+        old = self.entry("old", sequence=1)
+        new = self.entry("new", result=TestResult.FAIL, sequence=2)
+        moment = "2026-01-03T00:00:00.000000Z"
+        proposal = ReplacementProposal(
+            claim_id(old.claim), claim_id(new.claim), self.ref("correction"),
+            3, moment, moment)
+        other_target = replace(self.target, environment_id="staging")
+        unrelated = self.entry("unrelated", target=other_target, sequence=2)
+        absent_target = replace(self.target, environment_id="development")
+        for target, expected_entries, expected_pending, expected_status in (
+                (self.target, (old, new), (proposal,), ClaimGroupStatus.REPORTED_CONFLICT),
+                (other_target, (unrelated,), (), ClaimGroupStatus.REPORTED_PASS),
+                (absent_target, (), (), None)):
+            with self.subTest(target=target):
+                preview = project_claims(
+                    self.scope, (old, new, unrelated), known_through=3,
+                    effective_at=moment, target=target, replacements=(proposal,))
+                self.assertEqual(preview.pending_replacements, expected_pending)
+                self.assertEqual(preview.authority, "NOT_AUTHORITY")
+                self.assertEqual(tuple(entry for group in preview.groups
+                                       for entry in group.entries), expected_entries)
+                self.assertEqual(tuple(group.status for group in preview.groups),
+                                 () if expected_status is None else (expected_status,))
+                if target == self.target:
+                    self.assertEqual(set(preview.groups[0].claims),
+                                     {old.claim, new.claim})
+
+    def test_k07_target_filtered_replacements_respect_historical_cutoffs(self):
+        old = self.entry("old", sequence=1)
+        new = self.entry("new", result=TestResult.FAIL, sequence=2)
+        moment = "2026-01-03T00:00:00.000000Z"
+        proposal = ReplacementProposal(
+            claim_id(old.claim), claim_id(new.claim), self.ref("correction"),
+            3, moment, moment)
+        for known_through, effective_at, expected_entries, expected_pending in (
+                (1, moment, (old,), ()),
+                (2, moment, (old, new), ()),
+                (3, "2026-01-02T00:00:00.000000Z", (old, new), ()),
+                (3, moment, (old, new), (proposal,))):
+            with self.subTest(known_through=known_through, effective_at=effective_at):
+                preview = project_claims(
+                    self.scope, (old, new), known_through=known_through,
+                    effective_at=effective_at, target=self.target,
+                    replacements=(proposal,))
+                self.assertEqual(preview.pending_replacements, expected_pending)
+                self.assertEqual(preview.groups[0].entries, expected_entries)
+                self.assertEqual(preview.groups[0].status,
+                                 ClaimGroupStatus.REPORTED_PASS if known_through == 1
+                                 else ClaimGroupStatus.REPORTED_CONFLICT)
+                self.assertEqual(preview.authority, "NOT_AUTHORITY")
+
     def test_k07_foreign_replacement_evidence_and_early_sequence_rejected(self):
         old = self.entry("old", sequence=1)
         new = self.entry("new", result=TestResult.FAIL, sequence=2)
