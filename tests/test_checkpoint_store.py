@@ -20,7 +20,7 @@ from src.snapshot_membership import snapshot_nodes
 from src.memory.working_contracts import (
     Scope, TaskKey, ContextKey, BudgetSpec, BudgetUnit, CandidateKey,
     OccurrenceRef, OccurrenceKind, EvidenceKey, LocatorKind, PriorityTier,
-    FocusState, Integrity, Applicability, WorkingMemoryError,
+    FocusState, Integrity, Applicability, ErrorCode, WorkingMemoryError,
 )
 from src.memory.encoding import EventSource, EpisodeInput, EventContext, EventKind, OriginKind
 from src.memory.episode_store import capture_view, append_episode
@@ -1610,6 +1610,32 @@ db.close()
             ).fetchone()["count"],
             0,
         )
+
+    def test_commit_maps_matching_working_memory_error_code(self):
+        error = WorkingMemoryError(ErrorCode.INVALID_INPUT)
+        with mock.patch(
+            "src.memory.checkpoint_store._current_view",
+            side_effect=error,
+        ):
+            with self.assertRaises(CheckpointError) as caught:
+                commit_checkpoint(
+                    self.db, self.archive, request=self.request(),
+                    capture_policy=self.policy,
+                )
+        self.assertEqual(caught.exception.code, CheckpointErrorCode.INVALID_INPUT)
+
+    def test_commit_preserves_unmapped_working_memory_error_code(self):
+        error = WorkingMemoryError(ErrorCode.REQUIRED_OVER_BUDGET)
+        with mock.patch(
+            "src.memory.checkpoint_store._current_view",
+            side_effect=error,
+        ):
+            with self.assertRaises(WorkingMemoryError) as caught:
+                commit_checkpoint(
+                    self.db, self.archive, request=self.request(),
+                    capture_policy=self.policy,
+                )
+        self.assertEqual(caught.exception.code, ErrorCode.REQUIRED_OVER_BUDGET)
 
     def test_c14_exact_128_checkpoint_cap_retry_and_129th_rejection(self):
         initial = commit_checkpoint(

@@ -1295,9 +1295,10 @@ def commit_checkpoint(db, archive, *, request: CheckpointRequest,
         raise
     except WorkingMemoryError as exc:
         try:
-            raise CheckpointError(CheckpointErrorCode(exc.code.value)) from None
+            checkpoint_code = CheckpointErrorCode(exc.code.value)
         except ValueError:
             raise WorkingMemoryError(exc.code) from None
+        raise CheckpointError(checkpoint_code) from None
     except (EpisodeStoreError, VerificationStoreError) as exc:
         _map_store_error(exc)
     except SnapshotIntegrityError:
