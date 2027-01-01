@@ -789,6 +789,12 @@ def _applicability_for(verification, event_key, source):
     for outcome in verification.decision.outcomes:
         if (outcome.recorded.event_key == event_key
                 and source in outcome.sources):
+            target = verification.decision.target
+            # M05 applicability compares configuration; M01 also requires the
+            # recorded solution and test to match this agenda's target.
+            if (outcome.recorded.solution_id, outcome.recorded.test_id) != (
+                    target.solution_id, target.test_id):
+                return Applicability.MISMATCH
             value = outcome.applicability.value
             if value == "MATCH":
                 return Applicability.MATCH
@@ -1128,7 +1134,7 @@ def commit_checkpoint(db, archive, *, request: CheckpointRequest,
                     cue=agenda.cue, goal=agenda.goal,
                     capture_policy=capture_policy,
                 )
-                keys = checkpoint.bindings
+                candidate_keys = request.refresh_keys
                 if request.op is CheckpointOp.RECOVER:
                     eligible_keys = tuple(sorted(
                         (item.key for item in state.items
@@ -1138,12 +1144,8 @@ def commit_checkpoint(db, archive, *, request: CheckpointRequest,
                     ))
                     if request.refresh_keys != eligible_keys:
                         _fail("INVALID_INPUT")
-                    binding_by_key = {binding.key: binding for binding in checkpoint.bindings}
-                    keys = tuple(binding_by_key[key] for key in eligible_keys)
-                else:
-                    keys = tuple(next(b for b in checkpoint.bindings if b.key == k)
-                                 for k in request.refresh_keys)
-                candidate_keys = tuple(b.key for b in keys)
+                # Pass every requested key to pure refresh so its catalog
+                # membership/eligibility checks yield accepted typed errors.
                 resolutions = _make_resolutions(checkpoint, verification, candidate_keys, db, archive)
                 kind = OperationKind.RECOVER if request.op is CheckpointOp.RECOVER else OperationKind.REFRESH
                 transition = RefreshRequest(

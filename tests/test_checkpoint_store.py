@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 
 import relate
@@ -526,6 +527,259 @@ class CheckpointStoreTest(unittest.TestCase):
         self.assertTrue(all(item.text == "" for item in items))
         self.assertTrue(all(item.integrity.value == "UNKNOWN" for item in items))
         self.assertTrue(all(item.applicability.value == "UNKNOWN" for item in items))
+
+    def wrong_target_admission_cases(self, tier):
+        view, records, policy = self.put_recorded_tests(("wrong-target",))
+        receipt, source, _raw = records[0]
+        binding = FocusBinding(receipt.event_key, receipt.record_digest, source)
+        for field in ("test_id", "solution_id"):
+            target = replace(self.target, **{field: "different"})
+            for op in (CheckpointOp.START, CheckpointOp.FOCUS, CheckpointOp.RECONTEXT):
+                task = TaskKey(self.scope, field + "-" + op.value)
+                agenda = replace(
+                    self.agenda,
+                    context=ContextKey(task, "goal-1", view.snapshot_id, "epoch-1"),
+                    view=view, target=target,
+                )
+                version = 0
+                if op is not CheckpointOp.START:
+                    initial = replace(agenda, target=self.target) if op is CheckpointOp.RECONTEXT else agenda
+                    commit_checkpoint(
+                        self.db, self.archive,
+                        request=CheckpointRequest(
+                            task, 0, CheckpointOp.START, agenda=initial,
+                            incoming=(FocusAdmission(binding, tier),) if op is CheckpointOp.RECONTEXT else (),
+                        ),
+                        capture_policy=policy,
+                    )
+                    version = 1
+                if op is CheckpointOp.RECONTEXT:
+                    agenda = replace(agenda, context=replace(agenda.context, assessment_epoch="epoch-2"))
+                request = CheckpointRequest(
+                    task, version, op,
+                    agenda=agenda if op is not CheckpointOp.FOCUS else None,
+                    incoming=(FocusAdmission(binding, tier),),
+                )
+                yield field, op, request, policy, binding
+
+    def test_r1_required_wrong_target_admissions_are_atomic(self):
+        for field, op, request, policy, _binding in self.wrong_target_admission_cases(PriorityTier.REQUIRED):
+            with self.subTest(field=field, op=op):
+                before = self.fingerprint()
+                try:
+                    with self.assertRaises(WorkingMemoryError) as caught:
+                        commit_checkpoint(self.db, self.archive, request=request, capture_policy=policy)
+                    self.assertEqual(caught.exception.code, ErrorCode.REQUIRED_UNAVAILABLE)
+                finally:
+                    self.assertEqual(self.fingerprint(), before)
+
+    def test_r1_optional_wrong_target_never_supports_pack(self):
+        spec = BudgetSpec(BudgetUnit.UTF8_BYTE, 8192, 0, 0, "utf8")
+        for field, op, request, policy, binding in self.wrong_target_admission_cases(PriorityTier.RELEVANT):
+            with self.subTest(field=field, op=op):
+                receipt = commit_checkpoint(self.db, self.archive, request=request, capture_policy=policy)
+                result = resume(
+                    self.db, self.archive, task=request.task, expected_version=receipt.version,
+                    capture_policy=policy, spec=spec,
+                )
+                # M05's configuration MATCH is preserved; M01 additionally checks the target.
+                self.assertEqual(result.verification.decision.verdict.value, "NO_EVIDENCE")
+                self.assertEqual(result.verification.decision.outcomes[0].applicability.value, "MATCH")
+                item, = result.checkpoint.focus.items
+                self.assertEqual(item.integrity, Integrity.VERIFIED)
+                self.assertEqual(item.applicability, Applicability.MISMATCH)
+                self.assertNotIn(binding.key, result.pack.selected_keys)
+                self.assertIn(binding.key, result.pack.omitted_keys)
+                before = self.fingerprint()
+                self.assertTrue(validate_current_pack(
+                    self.db, self.archive, task=request.task, expected_version=receipt.version,
+                    checkpoint_digest=receipt.checkpoint_digest, current=result.pack,
+                    capture_policy=policy, spec=spec,
+                ))
+                with self.assertRaises(WorkingMemoryError) as ineligible:
+                    commit_checkpoint(
+                        self.db, self.archive,
+                        request=CheckpointRequest(request.task, receipt.version, CheckpointOp.REFRESH,
+                                                  refresh_keys=(binding.key,)),
+                        capture_policy=policy,
+                    )
+                self.assertEqual(ineligible.exception.code, ErrorCode.SOURCE_INVALID)
+                self.assertEqual(self.fingerprint(), before)
+
+    def test_r1_legacy_wrong_target_match_requires_revalidation(self):
+        view, records, policy = self.put_recorded_tests(("legacy-wrong-target",))
+        record, source, _raw = records[0]
+        binding = FocusBinding(record.event_key, record.record_digest, source)
+        spec = BudgetSpec(BudgetUnit.UTF8_BYTE, 8192, 0, 0, "utf8")
+        for field in ("test_id", "solution_id"):
+            with self.subTest(field=field):
+                task = TaskKey(self.scope, "legacy-" + field)
+                agenda = replace(
+                    self.agenda, view=view, target=replace(self.target, **{field: "different"}),
+                    context=ContextKey(task, "goal-1", view.snapshot_id, "epoch-1"),
+                )
+                # Reproduce the old M01 mapping only. Native M05 still reads, parses,
+                # admits and assesses the actual archived log and exact capture binding.
+                with mock.patch("src.memory.checkpoint_store._applicability_for", return_value=Applicability.MATCH):
+                    receipt = commit_checkpoint(
+                        self.db, self.archive,
+                        request=CheckpointRequest(task, 0, CheckpointOp.START, agenda=agenda,
+                                                  incoming=(FocusAdmission(binding, PriorityTier.REQUIRED),)),
+                        capture_policy=policy,
+                    )
+                historical = get_checkpoint(self.db, self.archive, task=task)
+                old_pack = pack(historical.focus, agenda.context, historical.focus.revision, spec)
+                before = self.fingerprint()
+                operations = (
+                    lambda: resume(self.db, self.archive, task=task, expected_version=1,
+                                   capture_policy=policy, spec=spec),
+                    lambda: validate_current_pack(
+                        self.db, self.archive, task=task, expected_version=1,
+                        checkpoint_digest=receipt.checkpoint_digest, current=old_pack,
+                        capture_policy=policy, spec=spec),
+                    lambda: commit_checkpoint(
+                        self.db, self.archive,
+                        request=CheckpointRequest(task, 1, CheckpointOp.FOCUS), capture_policy=policy),
+                    lambda: commit_checkpoint(
+                        self.db, self.archive,
+                        request=CheckpointRequest(task, 1, CheckpointOp.ADVANCE,
+                                                  next_step="inspect", boundary_id="next-boundary"),
+                        capture_policy=policy),
+                )
+                for index, operation in enumerate(operations):
+                    with self.assertRaises(CheckpointError, msg=str(index)) as stale:
+                        operation()
+                    self.assertEqual(stale.exception.code, CheckpointErrorCode.REVALIDATION_REQUIRED)
+                    self.assertEqual(self.fingerprint(), before)
+                refreshed = commit_checkpoint(
+                    self.db, self.archive,
+                    request=CheckpointRequest(task, 1, CheckpointOp.REFRESH, refresh_keys=(binding.key,)),
+                    capture_policy=policy,
+                )
+                self.assertTrue(refreshed.blocked)
+                blocked = get_checkpoint(self.db, self.archive, task=task)
+                self.assertEqual(blocked.focus.items, historical.focus.items)
+                self.assertEqual(blocked.focus.blocked_reasons, ((binding.key, ErrorCode.SOURCE_CHANGED),))
+                recovered = commit_checkpoint(
+                    self.db, self.archive,
+                    request=CheckpointRequest(task, 2, CheckpointOp.RECOVER, refresh_keys=(binding.key,)),
+                    capture_policy=policy,
+                )
+                self.assertTrue(recovered.blocked)
+                self.assertEqual(get_checkpoint(self.db, self.archive, task=task, version=1), historical)
+
+    def refresh_catalog_fixture(self):
+        view, records, policy = self.put_recorded_tests(("catalog-known", "catalog-unfocused"))
+        bindings = tuple(FocusBinding(record.event_key, record.record_digest, source)
+                         for record, source, _raw in records)
+        agenda = replace(self.agenda, view=view, context=replace(self.context, as_of_snapshot=view.snapshot_id))
+        commit_checkpoint(
+            self.db, self.archive,
+            request=CheckpointRequest(self.task, 0, CheckpointOp.START, agenda=agenda,
+                                      incoming=(FocusAdmission(bindings[0], PriorityTier.REQUIRED),)),
+            capture_policy=policy,
+        )
+        absent = replace(bindings[1].key, occurrence=replace(bindings[1].key.occurrence,
+                                                            occurrence_id="not-in-source-or-catalog"))
+        return bindings[0].key, bindings[1].key, absent, policy
+
+    def assert_unknown_refresh_is_atomic(self, keys, policy):
+        before = self.fingerprint()
+        checkpoint = get_checkpoint(self.db, self.archive, task=self.task)
+        try:
+            with self.assertRaises(WorkingMemoryError) as caught:
+                commit_checkpoint(
+                    self.db, self.archive,
+                    request=CheckpointRequest(self.task, 1, CheckpointOp.REFRESH, refresh_keys=keys),
+                    capture_policy=policy,
+                )
+            self.assertEqual(caught.exception.code, ErrorCode.UNKNOWN_REFERENCE)
+        finally:
+            self.assertEqual(self.fingerprint(), before)
+            self.assertEqual(get_checkpoint(self.db, self.archive, task=self.task), checkpoint)
+
+    def test_r2_refresh_admitted_but_unfocused_is_unknown(self):
+        known, unfocused, _absent, policy = self.refresh_catalog_fixture()
+        checkpoint = get_checkpoint(self.db, self.archive, task=self.task)
+        self.assertEqual(tuple(item.key for item in checkpoint.focus.items), (known,))
+        self.assertNotIn(unfocused, tuple(binding.key for binding in checkpoint.bindings))
+        self.assert_unknown_refresh_is_atomic((unfocused,), policy)
+
+    def test_r2_refresh_nonexistent_catalog_key_is_unknown(self):
+        _known, _unfocused, absent, policy = self.refresh_catalog_fixture()
+        self.assert_unknown_refresh_is_atomic((absent,), policy)
+
+    def test_r2_refresh_mixed_selection_never_partially_commits(self):
+        known, unfocused, absent, policy = self.refresh_catalog_fixture()
+        for unknown in (unfocused, absent):
+            with self.subTest(unknown=unknown):
+                self.assert_unknown_refresh_is_atomic((known, unknown), policy)
+        # A failed malformed request consumes no version slot; the known item
+        # can still refresh, block on unavailable approval, and fully recover.
+        refreshed = commit_checkpoint(
+            self.db, self.archive,
+            request=CheckpointRequest(self.task, 1, CheckpointOp.REFRESH, refresh_keys=(known,)),
+            capture_policy=policy,
+        )
+        self.assertEqual(refreshed.version, 2)
+        self.assertFalse(refreshed.blocked)
+        blocked = commit_checkpoint(
+            self.db, self.archive,
+            request=CheckpointRequest(self.task, 2, CheckpointOp.REFRESH, refresh_keys=(known,)),
+            capture_policy=CapturePolicy(self.scope, ()),
+        )
+        self.assertTrue(blocked.blocked)
+        recovered = commit_checkpoint(
+            self.db, self.archive,
+            request=CheckpointRequest(self.task, 3, CheckpointOp.RECOVER, refresh_keys=(known,)),
+            capture_policy=policy,
+        )
+        self.assertEqual(recovered.version, 4)
+        self.assertFalse(recovered.blocked)
+        result = resume(
+            self.db, self.archive, task=self.task, expected_version=4,
+            capture_policy=policy, spec=BudgetSpec(BudgetUnit.UTF8_BYTE, 8192, 0, 0, "utf8"),
+        )
+        self.assertEqual(result.pack.selected_keys, (known,))
+
+    def test_r3_required_negative_evidence_keeps_valid_pack_and_reject_verdict(self):
+        view, records, policy = self.put_recorded_tests(
+            ("pinned-pass", "pinned-fail"), result={"pinned-pass": "PASS", "pinned-fail": "FAIL"},
+        )
+        spec = BudgetSpec(BudgetUnit.UTF8_BYTE, 20000, 0, 0, "utf8")
+        for selected in ((0,), (1,), (0, 1)):
+            with self.subTest(selected=selected):
+                task = TaskKey(self.scope, "negative-" + "-".join(map(str, selected)))
+                agenda = replace(self.agenda, view=view,
+                                 context=ContextKey(task, "goal-1", view.snapshot_id, "epoch-1"))
+                admissions = tuple(
+                    FocusAdmission(FocusBinding(records[i][0].event_key, records[i][0].record_digest,
+                                                records[i][1]), PriorityTier.REQUIRED)
+                    for i in selected
+                )
+                receipt = commit_checkpoint(
+                    self.db, self.archive,
+                    request=CheckpointRequest(task, 0, CheckpointOp.START, agenda=agenda, incoming=admissions),
+                    capture_policy=policy,
+                )
+                before = self.fingerprint()
+                result = resume(self.db, self.archive, task=task, expected_version=1,
+                                capture_policy=policy, spec=spec)
+                self.assertEqual(set(result.pack.selected_keys), {records[i][1].candidate for i in selected})
+                self.assertTrue(all(item.tier is PriorityTier.REQUIRED and
+                                    item.applicability is Applicability.MATCH and
+                                    item.integrity is Integrity.VERIFIED
+                                    for item in result.checkpoint.focus.items))
+                self.assertEqual(result.verification.decision.verdict.value, "REJECT")
+                self.assertEqual(result.verification.decision.claim_status.value, "CONFLICTING")
+                self.assertEqual({o.recorded.result.value for o in result.verification.decision.outcomes},
+                                 {"PASS", "FAIL"})
+                self.assertTrue(validate_current_pack(
+                    self.db, self.archive, task=task, expected_version=1,
+                    checkpoint_digest=receipt.checkpoint_digest, current=result.pack,
+                    capture_policy=policy, spec=spec,
+                ))
+                self.assertEqual(self.fingerprint(), before)
 
     def test_c07_recorded_pass_and_fail_remain_conflicting_m05_evidence(self):
         view, records, policy = self.put_recorded_tests(
